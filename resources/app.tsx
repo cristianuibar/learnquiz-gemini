@@ -10,15 +10,15 @@ type HomeProps = {
   geminiAvailable: boolean
   nextReview: { id: string, prompt: string } | null
   paths: SavedPath[]
-  path: SavedPath & { lessons: { title: string, objective: string }[] } | null
+  path: SavedPath & { fromDocument: boolean, lessons: { title: string, objective: string }[] } | null
 }
 
-async function post(path: string, data: Record<string, string>) {
+async function post(path: string, data: Record<string, string> | File) {
   const response = await fetch(path, {
     method: 'POST',
     mode: 'same-origin',
-    headers: { 'Content-Type': 'application/json', 'X-LearnQuiz': '1' },
-    body: JSON.stringify(data),
+    headers: { 'Content-Type': data instanceof File ? 'application/octet-stream' : 'application/json', 'X-LearnQuiz': '1' },
+    body: data instanceof File ? data : JSON.stringify(data),
   })
   if (!response.ok) {
     const body = await response.json().catch(() => null)
@@ -102,19 +102,25 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
 
 function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
   const [topic, setTopic] = useState('')
+  const [file, setFile] = useState<File | null>(null)
+  const picker = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
-    if ([...topic.trim()].length > 200) {
+    if (file && (!file.size || file.size > 5 * 1024 * 1024)) {
+      setError('Choose a non-empty PDF, JPEG or PNG up to 5 MiB.')
+      return
+    }
+    if (!file && [...topic.trim()].length > 200) {
       setError('Use 200 characters or fewer for your topic.')
       return
     }
     setBusy(true)
     setError('')
     try {
-      const response = await post('/paths', { topic: topic.trim() })
+      const response = file ? await post('/paths/document', file) : await post('/paths', { topic: topic.trim() })
       const { id } = await response.json()
       window.location.assign(`/paths/${id}`)
     } catch (e) {
@@ -126,16 +132,42 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
   return <>
     <img className="mx-auto mb-7 w-48 sm:w-60" src={book} alt="" />
     <h1>What do you want<br /> to <em>learn?</em></h1>
-    <form className="topic mx-auto mt-10 flex max-w-xl flex-col gap-2 sm:flex-row" onSubmit={submit}>
-      <input aria-label="Topic" required placeholder="Enter a topic" value={topic}
-        disabled={!geminiAvailable || busy}
-        onChange={event => {
-          setTopic(event.target.value)
-          setError('')
-        }} />
-      <button className="primary shrink-0" disabled={!geminiAvailable || busy || !topic.trim()}>
-        {busy ? 'Creating…' : error ? 'Try again' : 'Create path'}
-      </button>
+    <form className="mx-auto mt-10 max-w-xl" onSubmit={submit}>
+      {file && <p id="file-privacy" className="mb-3 text-sm" role="status">
+        When you create a path, LearnQuiz sends the file to Google Gemini and discards the original.
+      </p>}
+      <div className="topic flex flex-col gap-2 sm:flex-row">
+        {file ? <div className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2">
+          <span className="truncate" dir="auto">{file.name}</span>
+          <button type="button" disabled={busy} onClick={() => {
+            if (picker.current) picker.current.value = ''
+            setFile(null)
+            setError('')
+          }}>Remove</button>
+        </div> : <input aria-label="Topic" required placeholder="Enter a topic" value={topic}
+          disabled={!geminiAvailable || busy}
+          onChange={event => {
+            setTopic(event.target.value)
+            setError('')
+          }} />}
+        <button className="primary shrink-0" aria-describedby={file ? 'file-privacy' : undefined}
+          disabled={!geminiAvailable || busy || (!file && !topic.trim())}>
+          {busy ? 'Creating…' : error ? 'Try again' : 'Create path'}
+        </button>
+      </div>
+      {geminiAvailable && <div className="mt-4">
+        <label className="relative inline-block cursor-pointer rounded-lg font-semibold text-(--violet) focus-within:outline-2 focus-within:outline-offset-4">
+          {file ? 'Choose another file' : 'Or choose a PDF or photo'}
+          <input type="file" ref={picker} className="sr-only" accept="application/pdf,image/jpeg,image/png"
+            aria-describedby="upload-details" disabled={busy} onChange={event => {
+              setFile(event.target.files?.[0] ?? null)
+              setError('')
+            }} />
+        </label>
+        <p id="upload-details" className="mt-2 text-sm">
+          One PDF (up to 10 pages), JPEG or PNG up to 5 MiB.
+        </p>
+      </div>}
     </form>
     {!geminiAvailable && <p className="mt-4">Creating new paths is currently unavailable.</p>}
     {error && <p className="mt-4" role="alert">{error}</p>}
@@ -224,7 +256,7 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
     {path.lessons.map((lesson, index) => <li key={index} className="pl-2">
       <h2>{lesson.title}</h2>
       <p className="mt-2 text-lg">{lesson.objective}</p>
-      {geminiAvailable && (active === null || active === index) && <div className="mt-4 grid gap-4">
+      {geminiAvailable && !path.fromDocument && (active === null || active === index) && <div className="mt-4 grid gap-4">
         {!question ? <button className="secondary justify-self-start" disabled={busy}
           onClick={() => request(index)}>{busy ? 'Preparing quiz…' : 'Start quiz'}</button> :
           <form className="grid gap-4" onSubmit={event => {

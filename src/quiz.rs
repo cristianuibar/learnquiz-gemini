@@ -38,7 +38,7 @@ async fn start(
     let learner = auth::session(&app.pool, &headers).await?;
     let objective: String = sqlx::query_scalar(
         "SELECT objective FROM lessons JOIN learning_paths ON path_id = id
-         WHERE path_id = $1 AND position = $2 AND learner_id = $3",
+         WHERE path_id = $1 AND position = $2 AND learner_id = $3 AND NOT from_document",
     )
     .bind(path)
     .bind(lesson)
@@ -63,7 +63,7 @@ async fn start(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Gemini is at its limit. Please try again later.",
             ),
-            Error::Upstream => Failure(
+            Error::Upstream | Error::Unreadable => Failure(
                 StatusCode::BAD_GATEWAY,
                 "Couldn't verify the quiz. Please try again.",
             ),

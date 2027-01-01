@@ -5,6 +5,8 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::ImageFormat;
 use laravel::inertia::AssertablePage;
 use serde_json::Value;
 use sqlx::postgres::PgConnectOptions;
@@ -16,6 +18,7 @@ use std::{
     },
 };
 use tokio::sync::OnceCell;
+use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
 pub async fn pool() -> PgPool {
@@ -220,7 +223,7 @@ pub async fn mock_gemini(pool: &PgPool, responses: Vec<Response>) -> (Gemini, Ar
 async fn mock_server(
     pool: &PgPool,
     responses: Vec<Response>,
-    accepts: fn(&Value) -> bool,
+    accepts: impl Fn(&Value) -> bool + Clone + Send + Sync + 'static,
 ) -> (Gemini, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
@@ -243,6 +246,26 @@ async fn mock_server(
     );
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     (Gemini::mock(pool.clone(), endpoint), calls)
+}
+
+async fn assert_private_path(
+    app: &Router,
+    guest: &str,
+    other: &str,
+    id: &str,
+    from_document: bool,
+) {
+    let url = format!("/paths/{id}");
+    page(send(app, &url, guest, Value::Null).await)
+        .await
+        .equals(
+            "path",
+            json!({"id":id,"topic":"Gravity","fromDocument":from_document,"lessons":lessons()}),
+        );
+    assert_eq!(
+        send(app, &url, other, Value::Null).await.status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
@@ -277,17 +300,7 @@ async fn guest_reopens_each_generation_in_order_and_other_guests_cannot() {
     let other = cookie(&home);
     page(home).await.has_count("paths", 0);
     for id in ids {
-        let url = format!("/paths/{id}");
-        page(send(&offline, &url, &guest, Value::Null).await)
-            .await
-            .equals(
-                "path",
-                json!({"id":id,"topic":"Gravity","lessons":lessons()}),
-            );
-        assert_eq!(
-            send(&offline, &url, &other, Value::Null).await.status(),
-            StatusCode::NOT_FOUND
-        );
+        assert_private_path(&offline, &guest, &other, &id, false).await;
     }
 }
 
@@ -456,4 +469,236 @@ async fn review_queue_is_due_first_at_the_boundary_and_private_across_refreshes(
                 json!({"id":first, "prompt":"What is gravity?"}),
             );
     }
+}
+
+fn photo(format: ImageFormat) -> Vec<u8> {
+    let mut output = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(128, 128, |x, y| {
+        image::Rgb([(x * y) as u8, x as u8, y as u8])
+    })
+    .write_to(&mut output, format)
+    .unwrap();
+    output.into_inner()
+}
+
+fn pdf(count: i32) -> Vec<u8> {
+    use lopdf::{Document, Object, dictionary};
+
+    let mut doc = Document::with_version("1.5");
+    doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    let pages = doc.new_object_id();
+    let kids: Vec<Object> = (0..count)
+        .map(|_| {
+            doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages})
+                .into()
+        })
+        .collect();
+    doc.objects.insert(
+        pages,
+        dictionary! {
+            "Type" => "Pages", "Count" => count, "Kids" => kids,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {}
+        }
+        .into(),
+    );
+    let root = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+    doc.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let xref = bytes.windows(5).position(|w| w == b"xref\n").unwrap();
+    let table = std::str::from_utf8(&bytes[xref..])
+        .unwrap()
+        .replace(" \n", "\n");
+    bytes.truncate(xref);
+    bytes.extend_from_slice(table.as_bytes());
+    bytes
+}
+
+fn upload(guest: &str, data: Vec<u8>) -> Request<Body> {
+    Request::post("/paths/document")
+        .header(header::COOKIE, guest)
+        .header("x-learnquiz", "1")
+        .header(header::CONTENT_TYPE, "application/pdf")
+        .body(Body::from(data))
+        .unwrap()
+}
+
+async fn document_server(
+    pool: &PgPool,
+    exchanges: Vec<(Value, Response)>,
+) -> (Gemini, Arc<AtomicUsize>) {
+    let (parts, responses): (VecDeque<_>, _) = exchanges.into_iter().unzip();
+    let parts = Arc::new(Mutex::new(parts));
+    mock_server(pool, responses, move |body| {
+        let config = &body["generationConfig"];
+        let schema = &config["responseJsonSchema"];
+        body.get("tools").is_none()
+            && config["responseMimeType"] == "application/json"
+            && config["maxOutputTokens"] == 512
+            && schema["properties"]["lessons"]["type"] == "array"
+            && schema["properties"]["topic"]["type"] == "string"
+            && schema["required"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&json!("topic")))
+            && parts.lock().unwrap().pop_front().as_ref() == body["contents"][0]["parts"].get(0)
+    })
+    .await
+}
+
+fn inline(mime: &str, bytes: &[u8]) -> Value {
+    json!({"inlineData":{"mimeType":mime,"data":STANDARD.encode(bytes)}})
+}
+
+#[tokio::test]
+async fn documents_create_private_paths_from_detected_file_content() {
+    let pool = pool().await;
+    let files = [
+        ("image/jpeg", photo(ImageFormat::Jpeg)),
+        ("image/png", photo(ImageFormat::Png)),
+        ("application/pdf", pdf(10)),
+    ];
+    let path = json!({"topic":"Gravity","lessons":lessons()});
+    let exchanges = files
+        .iter()
+        .map(|(mime, bytes)| (inline(mime, bytes), candidate("STOP", path.to_string())))
+        .collect();
+    let (gemini, calls) = document_server(&pool, exchanges).await;
+    let app = router(App { pool, gemini });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    for (mime, mut bytes) in files {
+        if mime == "image/jpeg" {
+            bytes.extend_from_slice(b"private phone trailer");
+        }
+        let response = app.clone().oneshot(upload(&guest, bytes)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "{mime}");
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = data["id"].as_str().unwrap();
+        assert_private_path(&app, &guest, &other, id, true).await;
+        let quiz = send(&app, &format!("/quizzes/{id}/1"), &guest, json!({})).await;
+        assert_eq!(quiz.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn invalid_uploads_are_refused_before_sending_any_data() {
+    let pool = pool().await;
+    let (gemini, calls) = mock_gemini(&pool, vec![]).await;
+    let app = router(App { pool, gemini });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let mut stalled = upload(&guest, vec![]);
+    *stalled.body_mut() = Body::from_stream(tokio_stream::once(()).then(|_| async {
+        tokio::time::pause();
+        tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+        Ok::<_, std::io::Error>("incomplete")
+    }));
+    let response = app.clone().oneshot(stalled).await.unwrap();
+    tokio::time::resume();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let mut cross_site = upload(&guest, pdf(1));
+    cross_site.headers_mut().remove("x-learnquiz");
+    let mut corrupt = photo(ImageFormat::Png);
+    corrupt.drain(40..80);
+    let mut oversized = pdf(1);
+    oversized.resize(5 * 1024 * 1024 + 1, 0);
+    for (request, expected) in [
+        (cross_site, StatusCode::FORBIDDEN),
+        (upload("", pdf(1)), StatusCode::UNAUTHORIZED),
+        (
+            upload(&guest, b"plain text".to_vec()),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (upload(&guest, corrupt), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            upload(&guest, b"%PDF-1.7 corrupt".to_vec()),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (upload(&guest, pdf(11)), StatusCode::UNPROCESSABLE_ENTITY),
+        (upload(&guest, oversized), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    page(send(&app, "/", &guest, Value::Null).await)
+        .await
+        .has_count("paths", 0);
+}
+
+#[tokio::test]
+async fn failed_documents_charge_each_attempt_without_saving_a_path() {
+    let pool = pool().await;
+    let bytes = photo(ImageFormat::Png);
+    let exchanges = [
+        StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        StatusCode::TOO_MANY_REQUESTS.into_response(),
+        StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        candidate("STOP", json!({"topic":"","lessons":[]}).to_string()),
+    ]
+    .into_iter()
+    .map(|response| (inline("image/png", &bytes), response))
+    .collect();
+    let (gemini, calls) = document_server(&pool, exchanges).await;
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+    });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let request = upload(&guest, bytes.clone());
+    let learner = auth::session(&pool, request.headers())
+        .await
+        .ok()
+        .unwrap()
+        .id;
+    for (request, expected, attempts) in [
+        (request, StatusCode::BAD_GATEWAY, 3),
+        (upload(&guest, bytes), StatusCode::UNPROCESSABLE_ENTITY, 4),
+    ] {
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT sum(reserved_micros)::bigint FROM gemini_spend WHERE scope = $1",
+        )
+        .bind(learner.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(spent, attempts as i64 * 7_000);
+        page(send(&app, "/", &guest, Value::Null).await)
+            .await
+            .has_count("paths", 0);
+    }
+}
+
+#[tokio::test]
+async fn slow_gemini_requests_keep_their_upload_slots() {
+    let pool = pool().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gemini = Gemini::mock(
+        pool.clone(),
+        format!("http://{}/", listener.local_addr().unwrap()),
+    );
+    let app = router(App { pool, gemini });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let mut requests = tokio::task::JoinSet::new();
+    let mut connections = Vec::new();
+    for _ in 0..3 {
+        requests.spawn(app.clone().oneshot(upload(&guest, photo(ImageFormat::Png))));
+        let (connection, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        connections.push(connection);
+    }
+    let next = app.oneshot(upload(&guest, vec![])).await.unwrap();
+    assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
 }

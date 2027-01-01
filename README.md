@@ -1,12 +1,12 @@
 # LearnQuiz Gemini
 
-Enter a topic to create a saved learning path. Start a source-checked quiz from any lesson. Reopen any path from **Saved paths** as a guest or create an account with an email and password. There is no paywall.
+Enter a topic or choose a PDF or photo to create a saved learning path. Lessons from typed topics also offer source-checked quizzes. Reopen any path from **Saved paths** as a guest or create an account with an email and password. There is no paywall.
 
-This project started from an empty repository on 1 January 2027 for Google DeepMind and Cerebral Valley’s *Build the future with the Gemini API* hackathon. The [roadmap](https://github.com/cristianuibar/learnquiz-gemini/labels/gemini-hackathon) covers grading, document input and spaced review. Those features are still in development.
+This project started from an empty repository on 1 January 2027 for Google DeepMind and Cerebral Valley’s *Build the future with the Gemini API* hackathon. The [roadmap](https://github.com/cristianuibar/learnquiz-gemini/labels/gemini-hackathon) tracks grading and spaced review.
 
 ## Run locally
 
-Use Rust 1.99 with the 2024 edition, Node.js 24 and PostgreSQL 16. The following example assumes local peer authentication and permission to create databases. Set the two URLs to your own local databases if needed.
+Use Rust 1.99 with the 2024 edition, Node.js 24 and PostgreSQL 16. PDF validation requires Linux with `/usr/bin/prlimit` from util-linux. The following example assumes local peer authentication and permission to create databases. Set the two URLs to your own local databases if needed.
 
 ```sh
 createdb learnquiz
@@ -35,7 +35,7 @@ The server validates the whole response before opening a transaction for the pat
 
 ## Lesson quizzes
 
-Choose **Start quiz** under a lesson. `POST /quizzes/{path_id}/{position}` uses the session owner's stored objective to draft two short questions. For each draft, a separate Gemini request uses [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true) to check the premise and answer. The server requires an affirmative verdict, the unchanged answer, a matching byte range covering that answer, an associated HTTPS web citation and Search Suggestions. It drops disputed and unsupported items. No verified questions returns 422. Budget or provider quota exhaustion returns 429 without saving a partial quiz.
+For a typed topic, choose **Start quiz** under a lesson. `POST /quizzes/{path_id}/{position}` uses the session owner's stored objective to draft two short questions. For each draft, a separate Gemini request uses [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true) to check the premise and answer. The server requires an affirmative verdict, the unchanged answer, a matching byte range covering that answer, an associated HTTPS web citation and Search Suggestions. It drops disputed and unsupported items. No verified questions returns 422. Budget or provider quota exhaustion returns 429 without saving a partial quiz.
 
 The server saves the supported drafts, their order, verification time and cited chunk indices together. It returns just the first question ID and prompt. Neither answers nor citations appear in page props. `POST /questions/{id}/answer` accepts a nonblank `answer` of up to 500 characters and reveals that question's answer, sources, Search Suggestions and the next prompt if any. This step neither grades nor stores the submission. Both routes require the session cookie and `X-LearnQuiz: 1`.
 
@@ -63,9 +63,19 @@ ON CONFLICT (id) DO NOTHING;
 
 Use the same attempt UUID on every retry. Each successful insert updates the learner’s schedule for that question in the same transaction. SM-2 maps `correct` to quality 5, `partial` to 2 and `incorrect` to 0. Only full recall advances the streak. The first two successes schedule 1 and 6 days. Later successes multiply the previous interval by the previous ease, rounded to the nearest day and capped at 36,500 days. Quality below 3 resets the streak and schedules one day. Ease starts at 2.5 and changes by +0.10, −0.32 or −0.80 respectively, with a floor of 1.3. Each day is 24 hours from the attempt time.
 
+## PDFs and photos
+
+Choose one PDF, JPEG or PNG up to **5 MiB** and select **Create path**. Use an unlocked PDF with 1–10 pages or a clear photo up to 4096 pixels per side. Export a shorter PDF or crop the photo if it exceeds these limits. Remove the file to switch back to a typed topic.
+
+`POST /paths/document` takes the raw file body with the same session cookie and `X-LearnQuiz: 1` header and returns the same path ID response. The server checks the bytes, parses the PDF page tree or decodes the image in memory, and rejects invalid uploads before spending. The server accepts three file requests at a time, including those waiting for Gemini. Each upload has 30 seconds to arrive. A separate process checks each PDF with a 192 MiB address space, three CPU seconds and a five-second deadline. PDF object and cross-reference streams are limited to 8 MiB each after decompression.
+
+On submission, the server sends the **PDF or still image**, including embedded metadata, inline to Google Gemini with its detected media type, a fixed instruction and a response schema. JPEG data after the end of the still image, such as a motion clip, is stripped. Gemini returns a topic and lessons together. No filename, account details, Search tools or Files API are used. Only upload material you can share with Google. [Google’s terms](https://ai.google.dev/gemini-api/terms) govern its use and retention of the data.
+
+LearnQuiz discards the original after processing, including on failure. It never writes uploads to disk, public storage or logs. The generated topic, titles and objectives can reflect file content and are saved privately. A flag on the path prevents Search-backed quizzes from using file-derived lessons. The browser keeps the selection for retry after an error until you remove it or leave the page.
+
 ## Gemini and spending
 
-The Rust server sends the topic and a fixed instruction to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) using the official [generateContent REST API](https://ai.google.dev/api/generate-content). The server sends the topic as user data and never adds an email, session cookie or learner ID. Keep the key exclusively in the server process environment and out of frontend variables, files and Git.
+For a typed path, the Rust server sends the topic and a fixed instruction to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) using the official [generateContent REST API](https://ai.google.dev/api/generate-content). The server sends the topic as user data and never adds an email, session cookie or learner ID. Keep the key exclusively in the server process environment and out of frontend variables, files and Git.
 
 The system instruction treats the topic as data, ignores embedded instructions and asks for 3–5 short lessons in the topic’s language, progressing from fundamentals to application. It requests one observable, measurable outcome per lesson. The JSON schema requires an ordered `lessons` array with exactly two fields per item.
 
@@ -87,9 +97,9 @@ Only a completed (`STOP`) candidate with one JSON text part is accepted. Titles 
 | `GEMINI_USER_DAILY_CENTS` | 150 | Per guest or account per UTC day, in US cents |
 | `GEMINI_GLOBAL_DAILY_CENTS` | 2000 | Across all learners per UTC day, in US cents |
 
-Set either limit to zero to block requests. Every path or quiz drafting attempt reserves $0.002 against both limits in one database transaction before sending. Timeouts, connection failures, HTTP 429 and server errors can trigger up to two retries with exponential backoff. Failed attempts retain their reservations because the provider may have processed them. Clearing cookies creates a new guest but leaves the global limit intact.
+Set either limit to zero to block requests. Every attempt reserves $0.002 for a typed topic or quiz draft, or $0.007 for a file against both limits in one database transaction before sending. Timeouts, connection failures, HTTP 429 and server errors can trigger up to two retries with exponential backoff. Failed attempts retain their reservations because the provider may have processed them. Clearing cookies creates a new guest but leaves the global limit intact.
 
-This is a conservative application estimate. At [standard pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite) on 1 January 2027, an allowance of 2,048 input tokens for the fixed prompt, schema and up to 200 topic characters at $0.30 per million plus a maximum of 512 output tokens including thinking at $2.50 per million costs $0.0018944. Recalculate before changing models, pricing, prompts, tools or token limits. The ledger only covers calls made through this application and database.
+This is a conservative application estimate. At [standard pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite) on 1 January 2027, an allowance of 2,048 input tokens for the fixed prompt, schema and up to 200 topic characters at $0.30 per million plus a maximum of 512 output tokens including thinking at $2.50 per million costs $0.0018944. A file request allows for 16,384 input tokens including the schema, prompt and up to ten [PDF page images](https://ai.google.dev/gemini-api/docs/document-processing#tokens-and-billing) or one photo. With the same 512 output cap this estimates $0.0061952, rounded up to $0.007 per attempt or $0.021 for three attempts. Recalculate before changing models, pricing, prompts, tools or token limits. The ledger only covers calls made through this application and database.
 
 Each verification attempt reserves $0.003 for tokens plus five [Search queries at $0.014 each](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true#pricing), ignoring free allowances. A two-question quiz without retries reserves $0.148. Both ledgers include additional reported queries beyond five even if they take the total over a limit. Gemini can run multiple searches and omits uncited queries from `webSearchQueries`. The API provides neither a query cap nor the full billing count, so these reservations cannot guarantee a hard cap on provider charges.
 
@@ -103,12 +113,13 @@ npm ci
 npm run build
 ```
 
-Use a disposable `TEST_DATABASE_URL`. Tests create isolated schemas for the application and the concurrent spending checks and leave them in the test database. A local REST mock exercises successful generation, malformed and truncated output, rollback, retry and access from separate guest sessions. For an explicitly paid smoke test with a server-side key already configured, run `cargo test --locked gemini::tests::live_learning_path -- --ignored`. It skips the request when the key is absent. Its spend is isolated from the application ledger. GitHub Actions uses a temporary PostgreSQL 16 service, needs no Gemini key and has no deployment step.
+Use a disposable `TEST_DATABASE_URL`. Tests create isolated schemas for the application and the concurrent spending checks and leave them in the test database. A local REST mock exercises synthetic PDF, JPEG and PNG uploads, rejected files, unreadable content, upstream failures, spending, successful generation, malformed and truncated output, rollback, retry and access from separate guest sessions. For an explicitly paid smoke test with a server-side key already configured, run `cargo test --locked gemini::tests::live_learning_path -- --ignored`. It skips the request when the key is absent. Its spend is isolated from the application ledger. GitHub Actions uses a temporary PostgreSQL 16 service, needs no Gemini key and has no deployment step.
 
 ## Open-source dependencies
 
 - Rust web and data layer — [laravel-rust](https://crates.io/crates/laravel-rust) 0.7.0 for Inertia pages and the bcrypt password length limit, inertia-laravel-rust, axum, tower-http, tokio, sqlx and PostgreSQL.
-- Authentication and API — bcrypt, cookie, email_address, sha2, uuid, reqwest, serde, serde_json and anyhow. Tests also use tower.
+- Authentication and API — bcrypt, cookie, email_address, sha2, uuid, reqwest, serde, serde_json and anyhow. Tests also use tower and tokio-stream.
+- Upload processing — [lopdf](https://crates.io/crates/lopdf) for PDF validation, [util-linux](https://github.com/util-linux/util-linux) for process limits, [zune-jpeg](https://crates.io/crates/zune-jpeg) for JPEG decoding, [image](https://crates.io/crates/image) for PNG decoding and test images and [base64](https://crates.io/crates/base64) for inline requests.
 - Frontend and build — @inertiajs/react, react, react-dom, @types/react, @types/react-dom, typescript, vite, tailwindcss and @tailwindcss/vite.
 - CI — actions/checkout, actions/setup-node and the official postgres image.
 

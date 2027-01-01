@@ -1,5 +1,6 @@
 mod auth;
 mod gemini;
+mod quiz;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +45,7 @@ fn router(app: App) -> Router {
         .route("/logout", post(auth::logout))
         .route("/paths", post(create_path))
         .route("/paths/{id}", get(home))
+        .merge(quiz::routes())
         .layer(DefaultBodyLimit::max(4096))
         .layer(inertia::axum::InertiaLayer::new(config))
         .nest_service(
@@ -160,6 +162,10 @@ async fn create_path(
             gemini::Error::Unavailable => Failure(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Creating new paths is currently unavailable.",
+            ),
+            gemini::Error::Quota => Failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Gemini is at its limit. Please try again later.",
             ),
             gemini::Error::Upstream => Failure(
                 StatusCode::BAD_GATEWAY,

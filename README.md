@@ -1,6 +1,6 @@
 # LearnQuiz Gemini
 
-Enter a topic or choose a PDF or photo to create a saved learning path. Lessons from typed topics also offer source-checked quizzes. Reopen any path from **Saved paths** as a guest or create an account with an email and password. There is no paywall.
+Enter a topic or choose a PDF or photo to create a saved learning path. Lessons from typed topics also offer source-checked quizzes with feedback on each answer. Reopen any path from **Saved paths** as a guest or create an account with an email and password. There is no paywall.
 
 This project started from an empty repository on 1 January 2027 for Google DeepMind and Cerebral Valley’s *Build the future with the Gemini API* hackathon. The [roadmap](https://github.com/cristianuibar/learnquiz-gemini/labels/gemini-hackathon) tracks grading and spaced review.
 
@@ -18,7 +18,7 @@ npm run build
 cargo run --locked
 ```
 
-Open [localhost:8000](http://localhost:8000) in a browser that permits Secure cookies on localhost. The server binds to loopback and runs pending migrations on startup. Rebuild the assets after frontend changes. The home page, email authentication and saved paths work without a Gemini key. Creating a path or starting a quiz requires a configured server.
+Open [localhost:8000](http://localhost:8000) in a browser that permits Secure cookies on localhost. The server binds to loopback and runs pending migrations on startup. Rebuild the assets after frontend changes. The home page, email authentication and saved paths work without a Gemini key. Creating a path, starting a quiz and grading an answer require a configured server.
 
 A 30-day HttpOnly, Secure, SameSite=Lax cookie identifies the session. PostgreSQL stores a digest of its random token. Registration keeps the guest identity and rotates the token. Logging in switches to the existing account. Logout revokes the current session. Five failed logins within a five-minute window block further attempts for that account until the window expires. A successful login resets the account counter. Registration and login share a global limit of 60 attempts per minute. Email is a login identifier only. Email verification and recovery are outside this foundation.
 
@@ -37,17 +37,21 @@ The server validates the whole response before opening a transaction for the pat
 
 For a typed topic, choose **Start quiz** under a lesson. `POST /quizzes/{path_id}/{position}` uses the session owner's stored objective to draft two short questions. For each draft, a separate Gemini request uses [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true) to check the premise and answer. The server requires an affirmative verdict, the unchanged answer, a matching byte range covering that answer, an associated HTTPS web citation and Search Suggestions. It drops disputed and unsupported items. No verified questions returns 422. Budget or provider quota exhaustion returns 429 without saving a partial quiz.
 
-The server saves the supported drafts, their order, verification time and cited chunk indices together. It returns just the first question ID and prompt. Neither answers nor citations appear in page props. `POST /questions/{id}/answer` accepts a nonblank `answer` of up to 500 characters and reveals that question's answer, sources, Search Suggestions and the next prompt if any. This step neither grades nor stores the submission. Both routes require the session cookie and `X-LearnQuiz: 1`.
+The server saves the supported drafts, their order, verification time and cited chunk indices together. It returns just the first question ID and prompt. Neither answers nor citations appear in page props. Both quiz routes require the session cookie and `X-LearnQuiz: 1`.
 
-[Google's terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) restrict reuse of Search content. Source links, titles and the supplied widget stay in memory pending one delivery to the requesting learner, for at most 30 minutes. They never enter PostgreSQL. Expired quizzes, server restarts and lost answer responses require starting again. The UI shows linked sources and the supplied HTML and CSS alongside the answer at the same width, with direct navigation and no tracking. It withholds the result if the widget cannot be safely rendered. See the [display requirements](https://cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-search-suggestions). Google retains grounding inputs and output for 30 days.
+`POST /questions/{id}/answer` accepts `{"answer":"About 20 N"}` from the owner. Blank answers and answers over 500 characters return 422 before any spending. Gemini compares the submission to the stored question and verified statement. The server requires a structured grade (`correct`, `partial` or `incorrect`), feedback and an index from the citations supporting that statement. Invalid grades return 502 and leave the question open. The learner sees the explanation, verified answer, sources and Search Suggestions inline, then can advance to the next prompt.
 
-To try the seeded lesson without a key, set `TEST_DATABASE_URL` as above and run `cargo test --locked seeded_lesson_reveals`. The mock asks what a 2 kg object weighs on Earth. Submitting “About 20 N” reveals 19.6 N at 9.8 m/s², a Physics source and a second question about the formula.
+Each quiz question UUID identifies one initial attempt. The trimmed submission, grade and feedback are saved under the learner in the same transaction that schedules review. Concurrent submissions wait for that question’s grading to finish. Repeating the same answer returns the saved correction without another request or schedule change. A different answer after completion returns 409. Another learner gets 404.
+
+[Google's terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) restrict reuse of Search content. Source links, titles and the supplied widget stay in memory pending one delivery to the requesting learner, for at most 30 minutes. They never enter PostgreSQL. After expiry or restart, unanswered questions require a new quiz. A retry of a completed attempt recovers the grade and feedback without replaying Search content. The UI shows linked sources and the supplied HTML and CSS alongside the answer at the same width, with direct navigation and no tracking. It withholds the result if the widget cannot be safely rendered. See the [display requirements](https://cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-search-suggestions). Google retains grounding inputs and output for 30 days.
+
+To try the seeded lesson without a key, set `TEST_DATABASE_URL` as above and run `cargo test --locked seeded_lesson_reveals`. The mock asks what a 2 kg object weighs on Earth. Submitting “About 20 N” earns partial credit and reveals 19.6 N at 9.8 m/s², a Physics source and a second question about the formula.
 
 ## Spaced reviews
 
 The home page shows **Next review** or **No reviews due right now.** For the current session, `due_reviews(learner_id)` returns questions due at or before the database clock, earliest first, breaking ties by question UUID. Home reads only the first ID and prompt. Refreshing leaves the schedule unchanged.
 
-The scheduler takes trusted, completed attempts in chronological order. The question interface is just a UUID and prompt, so a quiz can use its existing question ID. Only seed questions the learner may access. Grading and answer submission are separate work. To try a review in a disposable local database, register as `review@example.org` and run this seed twice. The second run leaves the same question due.
+The scheduler takes trusted, completed attempts in chronological order. The first graded attempt adds the question UUID and prompt to the review queue. Only seed questions the learner may access. To try a review in a disposable local database, register as `review@example.org` and run this seed twice. The second run leaves the same question due.
 
 ```sql
 INSERT INTO review_questions (id, prompt)
@@ -93,7 +97,7 @@ Only a completed (`STOP`) candidate with one JSON text part is accepted. Titles 
 
 | Server variable | Default | Purpose |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | Unset | Enable path and quiz generation |
+| `GEMINI_API_KEY` | Unset | Enable path and quiz generation and grading |
 | `GEMINI_USER_DAILY_CENTS` | 150 | Per guest or account per UTC day, in US cents |
 | `GEMINI_GLOBAL_DAILY_CENTS` | 2000 | Across all learners per UTC day, in US cents |
 
@@ -101,7 +105,7 @@ Set either limit to zero to block requests. Every attempt reserves $0.002 for a 
 
 This is a conservative application estimate. At [standard pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite) on 1 January 2027, an allowance of 2,048 input tokens for the fixed prompt, schema and up to 200 topic characters at $0.30 per million plus a maximum of 512 output tokens including thinking at $2.50 per million costs $0.0018944. A file request allows for 16,384 input tokens including the schema, prompt and up to ten [PDF page images](https://ai.google.dev/gemini-api/docs/document-processing#tokens-and-billing) or one photo. With the same 512 output cap this estimates $0.0061952, rounded up to $0.007 per attempt or $0.021 for three attempts. Recalculate before changing models, pricing, prompts, tools or token limits. The ledger only covers calls made through this application and database.
 
-Each verification attempt reserves $0.003 for tokens plus five [Search queries at $0.014 each](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true#pricing), ignoring free allowances. A two-question quiz without retries reserves $0.148. Both ledgers include additional reported queries beyond five even if they take the total over a limit. Gemini can run multiple searches and omits uncited queries from `webSearchQueries`. The API provides neither a query cap nor the full billing count, so these reservations cannot guarantee a hard cap on provider charges.
+Each verification attempt reserves $0.003 for tokens plus five [Search queries at $0.014 each](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true#pricing), ignoring free allowances. Grading reserves $0.003 per request without running another search. A two-question quiz without retries reserves $0.148 to generate and $0.006 to grade both answers. Both ledgers include additional reported queries beyond five even if they take the total over a limit. Gemini can run multiple searches and omits uncited queries from `webSearchQueries`. The API provides neither a query cap nor the full billing count, so these reservations cannot guarantee a hard cap on provider charges.
 
 ## Checks
 

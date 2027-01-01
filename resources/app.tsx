@@ -175,10 +175,13 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
 }
 
 type Question = { id: string, prompt: string }
+const verdicts = { correct: 'Correct', partial: 'Partly correct', incorrect: 'Incorrect' }
 type Result = {
   answer: string
-  sources: { title: string, uri: string }[]
-  suggestions: string
+  grade: keyof typeof verdicts
+  feedback: string
+  sources?: { title: string, uri: string }[]
+  suggestions?: string
   next: Question | null
 }
 
@@ -216,7 +219,7 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
   const [active, setActive] = useState<number | null>(null)
   const [question, setQuestion] = useState<Question | null>(null)
   const [answer, setAnswer] = useState('')
-  const [result, setResult] = useState<(Result & { markup: DocumentFragment }) | null>(null)
+  const [result, setResult] = useState<(Result & { markup?: DocumentFragment }) | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -239,11 +242,15 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
       } else {
         const response = await post(`/questions/${question.id}/answer`, { answer: answer.trim() })
         const data: Result = await response.json()
-        const markup = searchSuggestions(data.suggestions)
-        if (!markup || !data.sources.length || data.sources.some(source => !/^https:\/\//i.test(source.uri))) {
-          throw new Error('Couldn’t display the verified answer with its sources. Please restart the quiz.')
+        if (data.suggestions === undefined && data.sources === undefined) {
+          setResult(data)
+        } else {
+          const markup = searchSuggestions(data.suggestions ?? '')
+          if (!markup || !data.sources?.length || data.sources.some(source => !/^https:\/\//i.test(source.uri))) {
+            throw new Error('Couldn’t display the verified answer with its sources. Please restart the quiz.')
+          }
+          setResult({ ...data, markup })
         }
-        setResult({ ...data, markup })
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Please try again.')
@@ -265,18 +272,23 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
           }}>
             <p className="text-xl font-semibold" id="prompt">{question.prompt}</p>
             {result ? <>
+              <p>Your answer was <q>{answer.trim()}</q></p>
+              <div className="border-l-4 border-(--violet) pl-4">
+                <h3 className="text-lg font-bold" tabIndex={-1} ref={node => node?.focus()}>{verdicts[result.grade]}</h3>
+                <p className="mt-1">{result.feedback}</p>
+              </div>
               <div>
-                <h3 className="font-bold" tabIndex={-1} ref={node => node?.focus()}>Verified answer</h3>
+                <h3 className="font-bold">Verified answer</h3>
                 <p className="mt-1 whitespace-pre-line">{result.answer}</p>
               </div>
-              <ul aria-label="Sources" className="space-y-1">
+              {result.sources && <ul aria-label="Sources" className="space-y-1">
                 {result.sources.map(({ title, uri }) => <li key={uri}>
                   <a className="text-(--violet) underline" href={uri} target="_blank" rel="noopener noreferrer">{title}</a>
                 </li>)}
-              </ul>
+              </ul>}
               <meta name="referrer" content="no-referrer" />
               <div className="min-w-0 [contain:content]" ref={node => {
-                if (!node) return
+                if (!node || !result.markup) return
                 const root = node.shadowRoot ?? node.attachShadow({ mode: 'open' })
                 root.replaceChildren(result.markup.cloneNode(true))
               }} />
@@ -287,7 +299,7 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
                 placeholder="Your answer" value={answer} maxLength={500} required disabled={busy}
                 onChange={event => setAnswer(event.target.value)} />
               <button className="primary justify-self-start" disabled={busy || !answer.trim()}>
-                {busy ? 'Checking sources…' : 'Submit answer'}
+                {busy ? 'Grading…' : 'Submit answer'}
               </button>
             </>}
           </form>}

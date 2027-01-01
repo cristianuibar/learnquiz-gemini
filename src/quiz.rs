@@ -12,7 +12,8 @@ use axum::{
     routing::post,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::{
@@ -20,13 +21,37 @@ use crate::{
     gemini::{Error, quiz::Attribution},
 };
 
-type Pending = Arc<Mutex<HashMap<Uuid, Attribution>>>;
+struct Delivery {
+    grading: Arc<AsyncMutex<()>>,
+    attribution: Attribution,
+}
+
+type Pending = Arc<Mutex<HashMap<Uuid, Delivery>>>;
+const EXPIRED: Failure = Failure(StatusCode::GONE, "This quiz has expired. Start a new quiz.");
 
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/quizzes/{path}/{lesson}", post(start))
         .route("/questions/{id}/answer", post(answer))
         .layer(Extension(Pending::default()))
+}
+
+fn quiz_failure(error: Error, message: &'static str) -> Failure {
+    match error {
+        Error::Unavailable => Failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Quizzes are currently unavailable.",
+        ),
+        Error::Budget => Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Today's limit has been reached. Try again after midnight UTC.",
+        ),
+        Error::Quota => Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Gemini is at its limit. Please try again later.",
+        ),
+        Error::Upstream | Error::Unreadable => Failure(StatusCode::BAD_GATEWAY, message),
+    }
 }
 
 async fn start(
@@ -50,24 +75,7 @@ async fn start(
         .gemini
         .quiz(learner.id, &objective)
         .await
-        .map_err(|error| match error {
-            Error::Unavailable => Failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Quizzes are currently unavailable.",
-            ),
-            Error::Budget => Failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Today's limit has been reached. Try again after midnight UTC.",
-            ),
-            Error::Quota => Failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Gemini is at its limit. Please try again later.",
-            ),
-            Error::Upstream | Error::Unreadable => Failure(
-                StatusCode::BAD_GATEWAY,
-                "Couldn't verify the quiz. Please try again.",
-            ),
-        })?;
+        .map_err(|error| quiz_failure(error, "Couldn't verify the quiz. Please try again."))?;
     let first = questions.first().ok_or(Failure(
         StatusCode::UNPROCESSABLE_ENTITY,
         "No questions could be verified. Try another lesson.",
@@ -90,7 +98,13 @@ async fn start(
         .bind(question.indices)
         .fetch_one(&mut *tx)
         .await?;
-        delivery.push((id, question.attribution));
+        delivery.push((
+            id,
+            Delivery {
+                grading: Arc::default(),
+                attribution: question.attribution,
+            },
+        ));
     }
     tx.commit().await?;
     let ids: Vec<_> = delivery.iter().map(|(id, _)| *id).collect();
@@ -115,6 +129,16 @@ struct Submission {
     answer: String,
 }
 
+#[derive(sqlx::FromRow)]
+struct StoredQuestion {
+    prompt: String,
+    answer: String,
+    citation_indices: Vec<i32>,
+    next: Option<Value>,
+    submitted_answer: Option<String>,
+    result: Option<Value>,
+}
+
 async fn answer(
     State(app): State<App>,
     Extension(pending): Extension<Pending>,
@@ -123,16 +147,25 @@ async fn answer(
     Json(input): Json<Submission>,
 ) -> Result<impl IntoResponse, Failure> {
     let learner = auth::session(&app.pool, &headers).await?;
-    if !(1..=500).contains(&input.answer.trim().chars().count()) {
+    let submission = input.answer.trim();
+    if !(1..=500).contains(&submission.chars().count()) || submission.contains(char::is_control) {
         return Err(Failure(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Enter an answer of up to 500 characters.",
         ));
     }
-    let (answer, next): (String, Option<serde_json::Value>) = sqlx::query_as(
-        "SELECT q.answer, CASE WHEN n.id IS NOT NULL THEN json_build_object('id', n.id, 'prompt', n.prompt) END
+    let grading = pending.lock().unwrap().get(&id).map(|d| d.grading.clone());
+    let _guard = match grading {
+        Some(lock) => Some(lock.lock_owned().await),
+        None => None,
+    };
+    let question = sqlx::query_as::<_, StoredQuestion>(
+        "SELECT q.prompt, q.answer, q.citation_indices, a.submitted_answer,
+                CASE WHEN a.id IS NOT NULL THEN json_build_object('grade', a.grade, 'feedback', a.feedback) END AS result,
+                CASE WHEN n.id IS NOT NULL THEN json_build_object('id', n.id, 'prompt', n.prompt) END AS next
          FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
          LEFT JOIN quiz_questions n ON n.quiz_id = q.quiz_id AND n.position = q.position + 1
+         LEFT JOIN review_attempts a ON a.id = q.id AND a.learner_id = p.learner_id
          WHERE q.id = $1 AND p.learner_id = $2",
     )
     .bind(id)
@@ -140,12 +173,56 @@ async fn answer(
     .fetch_optional(&app.pool)
     .await?
     .ok_or(Failure(StatusCode::NOT_FOUND, "Question not found."))?;
-    let attribution = pending.lock().unwrap().remove(&id).ok_or(Failure(
-        StatusCode::GONE,
-        "This quiz has expired. Start a new quiz.",
-    ))?;
-    let mut result = json!(attribution);
-    result["answer"] = json!(answer);
-    result["next"] = json!(next);
+    let mut result = if let Some(result) = question.result {
+        if question.submitted_answer.as_deref() != Some(submission) {
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                "This question was already answered.",
+            ));
+        }
+        result
+    } else {
+        if !pending.lock().unwrap().contains_key(&id) {
+            return Err(EXPIRED);
+        }
+        let grade = app
+            .gemini
+            .grade(
+                learner.id,
+                &question.prompt,
+                &question.answer,
+                &question.citation_indices,
+                submission,
+            )
+            .await
+            .map_err(|error| {
+                quiz_failure(error, "Couldn't grade your answer. Please try again.")
+            })?;
+        let mut result = {
+            let pending = pending.lock().unwrap();
+            json!(pending.get(&id).ok_or(EXPIRED)?.attribution)
+        };
+        sqlx::query(
+            "WITH question AS (
+                INSERT INTO review_questions (id, prompt) VALUES ($1, $2) RETURNING id
+             )
+             INSERT INTO review_attempts (id, learner_id, question_id, grade, submitted_answer, feedback)
+             SELECT id, $3, id, $4, $5, $6 FROM question",
+        )
+        .bind(id)
+        .bind(question.prompt)
+        .bind(learner.id)
+        .bind(&grade.grade)
+        .bind(submission)
+        .bind(&grade.feedback)
+        .execute(&app.pool)
+        .await?;
+        pending.lock().unwrap().remove(&id);
+        result["grade"] = json!(grade.grade);
+        result["feedback"] = json!(grade.feedback);
+        result
+    };
+    result["answer"] = json!(question.answer);
+    result["next"] = json!(question.next);
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
 }

@@ -5,7 +5,13 @@ const FIRST: &str = "What does a 2 kg object weigh on Earth?";
 const SECOND: &str = "What formula relates weight to mass?";
 const WEIGHT: &str = "Its weight is 19.6 N at 9.8 m/s².";
 const FORMULA: &str = "Weight equals mass times gravitational acceleration.";
+const APPROXIMATE: &str = "About 20 N";
+const HINT: &str = "20 N is close. Multiplying 2 kg by 9.8 m/s² gives 19.6 N.";
 const WIDGET: &str = r#"<style>.chip { color: blue }</style><a class="chip" href="https://www.google.com/search?q=weight">weight</a>"#;
+
+fn verdict(grade: &str, feedback: &str, index: i32) -> String {
+    json!({"grade":grade,"feedback":feedback,"citationIndex":index}).to_string()
+}
 
 fn drafts() -> Response {
     candidate(
@@ -46,10 +52,20 @@ async fn seeded(responses: Vec<Response>) -> (Router, PgPool, String, Uuid, Arc<
         if config["maxOutputTokens"] != 512 {
             return false;
         }
-        if body.get("tools").is_none() {
-            return input == OBJECTIVE && config["responseJsonSchema"]["type"] == "array";
-        }
         let pair = serde_json::from_str::<Value>(input.as_str().unwrap_or_default()).ok();
+        if body.get("tools").is_none() {
+            let schema = &config["responseJsonSchema"];
+            if input == OBJECTIVE {
+                return schema["type"] == "array";
+            }
+            return config["responseMimeType"] == "application/json"
+                && schema["type"] == "object"
+                && [(FIRST, WEIGHT, APPROXIMATE), (SECOND, FORMULA, "mg"), (SECOND, FORMULA, "m/g")]
+                    .iter()
+                    .any(|(q, a, submission)| pair == Some(json!({
+                        "question":q,"verifiedAnswer":a,"citationIndices":[1],"submission":submission
+                    })));
+        }
         body["tools"] == json!([{"googleSearch":{}}])
             && [(FIRST, WEIGHT), (SECOND, FORMULA)]
                 .iter()
@@ -92,6 +108,15 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
         drafts(),
         Json(grounded(WEIGHT)).into_response(),
         Json(grounded(FORMULA)).into_response(),
+        candidate("STOP", verdict("partial", HINT, 1)),
+        candidate(
+            "STOP",
+            verdict(
+                "correct",
+                "Yes, mg multiplies mass by gravitational acceleration.",
+                1,
+            ),
+        ),
     ])
     .await;
     let other = cookie(&send(&app, "/", "", Value::Null).await);
@@ -112,8 +137,9 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
     for hidden in [WEIGHT, FORMULA, SECOND, "https://example.org/weight"] {
         assert!(!props.contains(hidden));
     }
-    let url = format!("/questions/{}/answer", first["id"].as_str().unwrap());
-    let input = json!({"answer":"About 20 N"});
+    let id: Uuid = serde_json::from_value(first["id"].clone()).unwrap();
+    let url = format!("/questions/{id}/answer");
+    let input = json!({"answer":APPROXIMATE});
     assert_eq!(
         send(&app, &url, &other, input.clone()).await.status(),
         StatusCode::NOT_FOUND
@@ -124,52 +150,102 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let result = read(
-        send(&app, &url, &guest, input.clone()).await,
-        StatusCode::OK,
-    )
-    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let submit = || send(&app, &url, &guest, input.clone());
+    let (a, b) = tokio::join!(submit(), submit());
+    let mut result = read(a, StatusCode::OK).await;
+    let mut retry = read(b, StatusCode::OK).await;
+    if result.get("sources").is_none() {
+        std::mem::swap(&mut result, &mut retry);
+    }
     assert_eq!(
         result,
         json!({
-            "answer":WEIGHT,"suggestions":WIDGET,
+            "answer":WEIGHT,"grade":"partial","feedback":HINT,"suggestions":WIDGET,
             "sources":[{"uri":"https://example.org/weight","title":"Physics"}],
             "next":{"id":result["next"]["id"],"prompt":SECOND}
         })
     );
     assert_eq!(
-        send(&app, &url, &guest, input.clone()).await.status(),
-        StatusCode::GONE
+        retry,
+        json!({
+            "answer":WEIGHT,"grade":"partial","feedback":HINT,"next":result["next"]
+        })
+    );
+    assert_eq!(read(submit().await, StatusCode::OK).await, retry);
+    assert_eq!(
+        send(&app, &url, &other, input.clone()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, &url, &guest, json!({"answer":"19.6 N"}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let attempts: Vec<(String, String, String, i32)> = sqlx::query_as(
+        "SELECT grade, submitted_answer, feedback, (ease * 100)::int
+         FROM review_attempts a JOIN review_schedules USING (learner_id, question_id)
+         JOIN learning_paths p USING (learner_id)
+         WHERE p.id = $1 AND question_id = $2",
+    )
+    .bind(path)
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts,
+        vec![("partial".into(), APPROXIMATE.into(), HINT.into(), 218)]
     );
     let url = format!(
         "/questions/{}/answer",
         result["next"]["id"].as_str().unwrap()
     );
-    let result = read(send(&app, &url, &guest, input).await, StatusCode::OK).await;
+    let result = read(
+        send(&app, &url, &guest, json!({"answer":"mg"})).await,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(result["answer"], FORMULA);
+    assert_eq!(result["grade"], "correct");
     assert!(result["next"].is_null());
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     let reserved: i64 = sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1")
         .bind(path).fetch_one(&pool).await.unwrap();
-    assert_eq!(reserved, 148_000);
+    assert_eq!(reserved, 154_000);
 }
 
 #[tokio::test]
-async fn only_cited_answers_survive_disputes_empty_grounding_and_unrelated_evidence() {
+async fn only_verified_answers_are_saved_and_invalid_grades_preserve_their_sources() {
     let mut disputed = grounded(WEIGHT);
     disputed["candidates"][0]["content"]["parts"][0]["text"] = json!(format!("DISPUTED\n{WEIGHT}"));
     let mut unrelated = grounded(FORMULA);
     unrelated["candidates"][0]["groundingMetadata"]["groundingSupports"][0]["segment"] =
         json!({"startIndex":0,"endIndex":9,"text":"SUPPORTED"});
-    let (app, pool, guest, path, _) = seeded(vec![
+    let invalid = [
+        candidate("STOP", verdict("almost", HINT, 1)),
+        candidate("STOP", verdict("correct", HINT, 0)),
+        candidate("STOP", verdict("correct", "  ", 1)),
+        candidate("STOP", verdict("correct", &"x".repeat(501), 1)),
+        candidate("STOP", json!(["correct", HINT, 1]).to_string()),
+        candidate("MAX_TOKENS", verdict("correct", HINT, 1)),
+    ];
+    let failures = invalid.len();
+    let mut responses = vec![
         drafts(),
         candidate("STOP", format!("SUPPORTED\n{WEIGHT}")),
         Json(unrelated).into_response(),
         drafts(),
         Json(disputed).into_response(),
         Json(grounded(FORMULA)).into_response(),
-    ])
-    .await;
+    ];
+    responses.extend(invalid);
+    responses.push(candidate(
+        "STOP",
+        verdict("incorrect", "Multiply by gravity.", 1),
+    ));
+    let (app, pool, guest, path, _) = seeded(responses).await;
     let url = format!("/quizzes/{path}/1");
     assert_eq!(
         send(&app, &url, &guest, json!({})).await.status(),
@@ -189,6 +265,19 @@ async fn only_cited_answers_survive_disputes_empty_grounding_and_unrelated_evide
     .await
     .unwrap();
     assert_eq!(saved, vec![(SECOND.into(), FORMULA.into(), vec![1])]);
+    let url = format!("/questions/{}/answer", first["id"].as_str().unwrap());
+    let submit = || send(&app, &url, &guest, json!({"answer":"m/g"}));
+    for _ in 0..failures {
+        assert_eq!(submit().await.status(), StatusCode::BAD_GATEWAY);
+    }
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM review_attempts a JOIN learning_paths p USING (learner_id) WHERE p.id = $1",
+    ).bind(path).fetch_one(&pool).await.unwrap();
+    assert_eq!(attempts, 0);
+    let result = read(submit().await, StatusCode::OK).await;
+    assert_eq!(result["grade"], "incorrect");
+    assert_eq!(result["sources"][0]["uri"], "https://example.org/weight");
+    assert_eq!(result["suggestions"], WIDGET);
 }
 
 #[tokio::test]

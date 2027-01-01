@@ -33,6 +33,7 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/quizzes/{path}/{lesson}", post(start))
         .route("/questions/{id}/answer", post(answer))
+        .route("/questions/{id}/speech", post(speech))
         .layer(Extension(Pending::default()))
 }
 
@@ -137,6 +138,7 @@ struct StoredQuestion {
     next: Option<Value>,
     submitted_answer: Option<String>,
     result: Option<Value>,
+    speech_window_open: bool,
 }
 
 async fn answer(
@@ -161,6 +163,7 @@ async fn answer(
     };
     let question = sqlx::query_as::<_, StoredQuestion>(
         "SELECT q.prompt, q.answer, q.citation_indices, a.submitted_answer,
+                q.verified_at > now() - interval '30 minutes' AS speech_window_open,
                 CASE WHEN a.id IS NOT NULL THEN json_build_object('grade', a.grade, 'feedback', a.feedback) END AS result,
                 CASE WHEN n.id IS NOT NULL THEN json_build_object('id', n.id, 'prompt', n.prompt) END AS next
          FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
@@ -224,5 +227,45 @@ async fn answer(
     };
     result["answer"] = json!(question.answer);
     result["next"] = json!(question.next);
+    if app.gemini.speech_available() && question.speech_window_open {
+        result["speechUrl"] = json!(format!("/questions/{id}/speech"));
+    }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
+}
+
+async fn speech(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Failure> {
+    let learner = auth::session(&app.pool, &headers).await?;
+    if !app.gemini.speech_available() {
+        return Err(Failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Read aloud is unavailable.",
+        ));
+    }
+    let feedback: String = sqlx::query_scalar(
+        "SELECT a.feedback FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
+         JOIN review_attempts a ON a.id = q.id AND a.learner_id = p.learner_id
+         WHERE q.id = $1 AND p.learner_id = $2 AND a.feedback IS NOT NULL
+           AND q.verified_at > now() - interval '30 minutes'",
+    )
+    .bind(id)
+    .bind(learner.id)
+    .fetch_optional(&app.pool)
+    .await?
+    .ok_or(Failure(StatusCode::NOT_FOUND, "Explanation not found."))?;
+    let wav = app
+        .gemini
+        .speech(learner.id, &feedback)
+        .await
+        .map_err(|error| quiz_failure(error, "Couldn't load the audio."))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "audio/wav"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        wav,
+    ))
 }

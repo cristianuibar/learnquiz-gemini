@@ -45,10 +45,22 @@ fn grounded(answer: &str) -> Value {
 }
 
 async fn seeded(responses: Vec<Response>) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
+    seeded_with_speech(None, responses).await
+}
+
+async fn seeded_with_speech(
+    speech_limit: Option<i64>,
+    responses: Vec<Response>,
+) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
     let pool = pool().await;
-    let (gemini, calls) = mock_server(&pool, responses, |body| {
+    let (mut gemini, calls) = mock_server(&pool, responses, |body| {
         let input = &body["contents"][0]["parts"][0]["text"];
         let config = &body["generationConfig"];
+        if config["responseModalities"] == json!(["AUDIO"]) {
+            return input == HINT
+                && config["maxOutputTokens"] == 750
+                && config["speechConfig"]["voiceConfig"]["voice"] == "Kore";
+        }
         if config["maxOutputTokens"] != 512 {
             return false;
         }
@@ -72,6 +84,9 @@ async fn seeded(responses: Vec<Response>) -> (Router, PgPool, String, Uuid, Arc<
                 .any(|(q, a)| pair == Some(json!({"question":q,"answer":a})))
     })
     .await;
+    if let Some(limit) = speech_limit {
+        gemini.enable_mock_speech(limit);
+    }
     let app = router(App {
         pool: pool.clone(),
         gemini,
@@ -165,6 +180,11 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
             "sources":[{"uri":"https://example.org/weight","title":"Physics"}],
             "next":{"id":result["next"]["id"],"prompt":SECOND}
         })
+    );
+    let speech = format!("/questions/{id}/speech");
+    assert_eq!(
+        send(&app, &speech, &guest, json!({})).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
         retry,
@@ -303,4 +323,111 @@ async fn exhausted_search_quota_charges_each_attempt_and_saves_no_partial_quiz()
     .await
     .unwrap();
     assert_eq!(ledger, (308_000, 0));
+}
+
+fn wav(samples: u32) -> Vec<u8> {
+    let size = samples * 2;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + size).to_le_bytes());
+    bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    bytes.extend(24_000u32.to_le_bytes());
+    bytes.extend(48_000u32.to_le_bytes());
+    bytes.extend(b"\x02\0\x10\0data");
+    bytes.extend(size.to_le_bytes());
+    bytes.resize(44 + size as usize, 0);
+    bytes
+}
+
+fn audio(bytes: &[u8]) -> Response {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    Json(json!({"candidates":[{"finishReason":"STOP","content":{
+        "role":"model","parts":[{"inlineData":{"mimeType":"audio/wav","data":STANDARD.encode(bytes)}}]
+    }}]})).into_response()
+}
+
+#[tokio::test]
+async fn speech_is_private_after_reveal_and_charges_each_attempt_without_blocking_the_quiz() {
+    let clip = wav(24_000 * 30);
+    let (app, pool, guest, path, calls) = seeded_with_speech(
+        Some(198_000),
+        vec![
+            drafts(),
+            Json(grounded(WEIGHT)).into_response(),
+            Json(grounded(FORMULA)).into_response(),
+            candidate("STOP", verdict("partial", HINT, 1)),
+            audio(&clip),
+            audio(&wav(100)[..200]),
+            audio(&wav(24_000 * 30 + 1)),
+            StatusCode::TOO_MANY_REQUESTS.into_response(),
+            candidate("STOP", verdict("correct", "Yes, weight is mg.", 1)),
+        ],
+    )
+    .await;
+    let first = read(
+        send(&app, &format!("/quizzes/{path}/1"), &guest, json!({})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let question = format!("/questions/{}", first["id"].as_str().unwrap());
+    let speech = format!("{question}/speech");
+    assert_eq!(
+        send(&app, &speech, &guest, json!({})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let url = format!("{question}/answer");
+    let submit = || send(&app, &url, &guest, json!({"answer":APPROXIMATE}));
+    let result = read(submit().await, StatusCode::OK).await;
+    assert_eq!(result["speechUrl"], speech);
+    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    assert_eq!(
+        send(&app, &speech, &other, json!({})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    let response = send(&app, &speech, &guest, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), clip.len()).await.unwrap(),
+        clip
+    );
+    for (status, attempts) in [
+        (StatusCode::BAD_GATEWAY, 6),
+        (StatusCode::BAD_GATEWAY, 7),
+        (StatusCode::TOO_MANY_REQUESTS, 8),
+        (StatusCode::TOO_MANY_REQUESTS, 8),
+    ] {
+        assert_eq!(
+            send(&app, &speech, &guest, json!({})).await.status(),
+            status
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+    }
+    let reserved: i64 = sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1")
+        .bind(path).fetch_one(&pool).await.unwrap();
+    assert_eq!(reserved, 195_000);
+    sqlx::query("UPDATE quiz_questions SET verified_at = now() - interval '31 minutes' WHERE path_id = $1 AND position = 1")
+        .bind(path).execute(&pool).await.unwrap();
+    let retry = read(submit().await, StatusCode::OK).await;
+    assert_eq!(retry["feedback"], HINT);
+    assert!(retry.get("speechUrl").is_none());
+    assert_eq!(
+        send(&app, &speech, &guest, json!({})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let next = format!(
+        "/questions/{}/answer",
+        result["next"]["id"].as_str().unwrap()
+    );
+    let result = read(
+        send(&app, &next, &guest, json!({"answer":"mg"})).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(result["answer"], FORMULA);
 }

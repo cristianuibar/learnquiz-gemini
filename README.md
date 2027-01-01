@@ -47,6 +47,14 @@ Each quiz question UUID identifies one initial attempt. The trimmed submission, 
 
 To try the seeded lesson without a key, set `TEST_DATABASE_URL` as above and run `cargo test --locked seeded_lesson_reveals`. The mock asks what a 2 kg object weighs on Earth. Submitting “About 20 N” earns partial credit and reveals 19.6 N at 9.8 m/s², a Physics source and a second question about the formula.
 
+### Read aloud
+
+After grading, use **Read aloud** with Enter or Space. The same button stops loading or playback. Replay uses the clip already in the tab. Moving on releases the clip. Audio failures leave the text, sources and quiz controls available.
+
+Speech is off by default. With a server key and `GEMINI_TTS_ENABLED=true`, the answer includes a `speechUrl`. The browser requests it only on activation. `POST /questions/{id}/speech` requires the session cookie and `X-LearnQuiz: 1`. During the quiz’s 30-minute window, the server sends only the grading explanation from the learner’s completed attempt (up to 500 characters) to [Gemini 3.8 Flash-Lite TTS](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash-lite-tts) using [single-speaker speech generation](https://ai.google.dev/gemini-api/docs/speech-generation?generate-content=true). It returns a private, non-cacheable WAV of at most 30 seconds.
+
+Run `cargo test --locked speech_is_private` against the disposable test database for mock playback responses and refusals. Before enabling speech in the demo, rehearse with an authorized key in a separate test environment. Check keyboard play, stop, replay and advancing during playback. Set the flag to `false` or unset it and restart the server to disable speech.
+
 ## Spaced reviews
 
 The home page shows **Next review** or **No reviews due right now.** For the current session, `due_reviews(learner_id)` returns questions due at or before the database clock, earliest first, breaking ties by question UUID. Home reads only the first ID and prompt. Refreshing leaves the schedule unchanged.
@@ -98,6 +106,7 @@ Only a completed (`STOP`) candidate with one JSON text part is accepted. Titles 
 | Server variable | Default | Purpose |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Unset | Enable path and quiz generation and grading |
+| `GEMINI_TTS_ENABLED` | `false` | Enable read aloud only with `true` and a configured key |
 | `GEMINI_USER_DAILY_CENTS` | 150 | Per guest or account per UTC day, in US cents |
 | `GEMINI_GLOBAL_DAILY_CENTS` | 2000 | Across all learners per UTC day, in US cents |
 
@@ -106,6 +115,8 @@ Set either limit to zero to block requests. Every attempt reserves $0.002 for a 
 This is a conservative application estimate. At [standard pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite) on 1 January 2027, an allowance of 2,048 input tokens for the fixed prompt, schema and up to 200 topic characters at $0.30 per million plus a maximum of 512 output tokens including thinking at $2.50 per million costs $0.0018944. A file request allows for 16,384 input tokens including the schema, prompt and up to ten [PDF page images](https://ai.google.dev/gemini-api/docs/document-processing#tokens-and-billing) or one photo. With the same 512 output cap this estimates $0.0061952, rounded up to $0.007 per attempt or $0.021 for three attempts. Recalculate before changing models, pricing, prompts, tools or token limits. The ledger only covers calls made through this application and database.
 
 Each verification attempt reserves $0.003 for tokens plus five [Search queries at $0.014 each](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true#pricing), ignoring free allowances. Grading reserves $0.003 per request without running another search. A two-question quiz without retries reserves $0.148 to generate and $0.006 to grade both answers. Both ledgers include additional reported queries beyond five even if they take the total over a limit. Gemini can run multiple searches and omits uncited queries from `webSearchQueries`. The API provides neither a query cap nor the full billing count, so these reservations cannot guarantee a hard cap on provider charges.
+
+Each speech request reserves $0.011 against the same two daily limits before calling Gemini, with no automatic retries or refunds. At [standard rates from 1 January 2027](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash-lite-tts), this covers 2,000 input tokens at $1 per million and up to 750 audio tokens at $12 per million (25 tokens per second).
 
 ## Checks
 
@@ -123,7 +134,7 @@ Use a disposable `TEST_DATABASE_URL`. Tests create isolated schemas for the appl
 
 - Rust web and data layer — [laravel-rust](https://crates.io/crates/laravel-rust) 0.7.0 for Inertia pages and the bcrypt password length limit, inertia-laravel-rust, axum, tower-http, tokio, sqlx and PostgreSQL.
 - Authentication and API — bcrypt, cookie, email_address, sha2, uuid, reqwest, serde, serde_json and anyhow. Tests also use tower and tokio-stream.
-- Upload processing — [lopdf](https://crates.io/crates/lopdf) for PDF validation, [util-linux](https://github.com/util-linux/util-linux) for process limits, [zune-jpeg](https://crates.io/crates/zune-jpeg) for JPEG decoding, [image](https://crates.io/crates/image) for PNG decoding and test images and [base64](https://crates.io/crates/base64) for inline requests.
+- Upload processing — [lopdf](https://crates.io/crates/lopdf) for PDF validation, [util-linux](https://github.com/util-linux/util-linux) for process limits, [zune-jpeg](https://crates.io/crates/zune-jpeg) for JPEG decoding, [image](https://crates.io/crates/image) for PNG decoding and test images and [base64](https://crates.io/crates/base64) for inline requests and speech responses.
 - Frontend and build — @inertiajs/react, react, react-dom, @types/react, @types/react-dom, typescript, vite, tailwindcss and @tailwindcss/vite.
 - CI — actions/checkout, actions/setup-node and the official postgres image.
 

@@ -191,7 +191,7 @@ function ReadAloud({ url }: { url: string }) {
   const [audio] = useState(() => typeof Audio === 'function' && typeof AbortController === 'function'
     && typeof URL.createObjectURL === 'function' ? new Audio() : null)
   const request = useRef<AbortController | null>(null)
-  const [state, setState] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle')
+  const [state, setState] = useState<'idle' | 'loading' | 'ready' | 'playing' | 'error'>('idle')
 
   useEffect(() => {
     if (!audio) return
@@ -239,14 +239,16 @@ function ReadAloud({ url }: { url: string }) {
       }
       await audio.play()
       if (!controller.signal.aborted) setState('playing')
-    } catch {
-      if (!controller.signal.aborted) setState('error')
+    } catch (error) {
+      if (controller.signal.aborted) return
+      setState(audio.src && error instanceof DOMException && error.name === 'NotAllowedError' ? 'ready' : 'error')
     }
   }
 
   return <>
     <button type="button" className="secondary justify-self-start" onClick={toggle}>
-      {state === 'loading' ? 'Stop loading audio' : state === 'playing' ? 'Stop reading' : 'Read aloud'}
+      {state === 'loading' ? 'Stop loading audio' : state === 'playing' ? 'Stop reading' :
+        state === 'ready' ? 'Play audio' : 'Read aloud'}
     </button>
     {state === 'error' && <p role="alert">Couldn’t play the explanation.</p>}
   </>

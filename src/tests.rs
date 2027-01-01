@@ -82,10 +82,10 @@ async fn guest_registration_rotates_session_and_login_restores_account() {
         .component("Home")
         .equals("email", Value::Null)
         .equals("geminiAvailable", false);
-    let learner: Uuid = sqlx::query_scalar("SELECT id FROM learners")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, guest.parse().unwrap());
+    headers.insert("x-learnquiz", "1".parse().unwrap());
+    let learner = auth::session(&pool, &headers).await.ok().unwrap().id;
     let credentials = json!({"email":"Ada@example.org","password":"testing-only"});
     let register = send(&app, "/register", &guest, credentials.clone()).await;
     assert_eq!(register.status(), StatusCode::NO_CONTENT);
@@ -130,4 +130,40 @@ async fn guest_registration_rotates_session_and_login_restores_account() {
     page(send(&app, "/", &cookie(&login), Value::Null).await)
         .await
         .equals("email", "ada@example.org");
+}
+
+#[tokio::test]
+async fn login_throttle_survives_a_new_guest_session() {
+    let pool = pool().await;
+    let app = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool.clone(), None).unwrap(),
+    });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let account = json!({"email":"Grace@example.org","password":"testing-only"});
+    assert_eq!(
+        send(&app, "/register", &guest, account.clone())
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    for _ in 0..5 {
+        let wrong = json!({"email":"grace@example.org","password":"incorrect-test"});
+        assert_eq!(
+            send(&app, "/login", &guest, wrong).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let fresh = cookie(&send(&app, "/", "", Value::Null).await);
+    assert_eq!(
+        send(&app, "/login", &fresh, account.clone()).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    sqlx::query("UPDATE auth_limits SET expires_at = now() WHERE scope = (SELECT id::text FROM learners WHERE email = 'grace@example.org')")
+        .execute(&pool).await.unwrap();
+    assert_eq!(
+        send(&app, "/login", &fresh, account).await.status(),
+        StatusCode::NO_CONTENT
+    );
 }

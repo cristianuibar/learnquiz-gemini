@@ -20,7 +20,7 @@ cargo run --locked
 
 Open [localhost:8000](http://localhost:8000) in a browser that permits Secure cookies on localhost. The server binds to loopback and runs pending migrations on startup. Rebuild the assets after frontend changes. The home page and email authentication work without a Gemini key. The preview form shows an offline state until the server has a key.
 
-A 30-day HttpOnly, Secure, SameSite=Lax cookie identifies the session. PostgreSQL stores a digest of its random token. Registration keeps the guest identity and rotates the token. Logging in switches to the existing account. Logout revokes the current session. Email is a login identifier only. Email verification and recovery are outside this foundation.
+A 30-day HttpOnly, Secure, SameSite=Lax cookie identifies the session. PostgreSQL stores a digest of its random token. Registration keeps the guest identity and rotates the token. Logging in switches to the existing account. Logout revokes the current session. Five failed logins within a five-minute window block further attempts for that account until the window expires. A successful login resets the account counter. Registration and login share a global limit of 60 attempts per minute. Email is a login identifier only. Email verification and recovery are outside this foundation.
 
 ## Gemini and spending
 
@@ -50,7 +50,7 @@ Use a disposable `TEST_DATABASE_URL`. Each test run creates an isolated schema a
 
 ## Open-source dependencies
 
-- Rust web and data layer — [laravel-rust](https://crates.io/crates/laravel-rust) 0.7.0 for Inertia pages and password verification, inertia-laravel-rust, axum, tower-http, tokio, sqlx and PostgreSQL.
+- Rust web and data layer — [laravel-rust](https://crates.io/crates/laravel-rust) 0.7.0 for Inertia pages and the bcrypt password length limit, inertia-laravel-rust, axum, tower-http, tokio, sqlx and PostgreSQL.
 - Authentication and API — bcrypt, cookie, email_address, sha2, uuid, reqwest, serde, serde_json and anyhow. Tests also use tower.
 - Frontend and build — @inertiajs/react, react, react-dom, @types/react, @types/react-dom, typescript, vite, tailwindcss and @tailwindcss/vite.
 - CI — actions/checkout, actions/setup-node and the official postgres image.

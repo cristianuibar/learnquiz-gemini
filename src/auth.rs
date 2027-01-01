@@ -141,6 +141,38 @@ fn changed(cookie: HeaderValue) -> Response {
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
 
+async fn throttle(pool: &PgPool, scope: &str, limit: i32, minutes: i32) -> Result<(), Failure> {
+    let count = sqlx::query(
+        "INSERT INTO auth_limits AS a (scope, attempts, expires_at)
+         VALUES ($1, 1, now() + make_interval(mins => $3))
+         ON CONFLICT (scope) DO UPDATE SET
+             attempts = CASE WHEN a.expires_at <= now() THEN 1 ELSE a.attempts + 1 END,
+             expires_at = CASE WHEN a.expires_at <= now() THEN excluded.expires_at ELSE a.expires_at END
+         WHERE a.expires_at <= now() OR a.attempts < $2"
+    ).bind(scope).bind(limit).bind(minutes).execute(pool).await?;
+    if count.rows_affected() == 0 {
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts. Try again in a few minutes.",
+        ));
+    }
+    Ok(())
+}
+
+async fn password_job<T: Send + 'static>(
+    job: impl FnOnce() -> bcrypt::BcryptResult<T> + Send + 'static,
+) -> Result<T, Failure> {
+    let slot = HASH_SLOTS.try_acquire().map_err(|_| BUSY)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        job()
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or(BUSY)
+}
+
 pub async fn register(
     State(app): State<App>,
     headers: HeaderMap,
@@ -151,15 +183,11 @@ pub async fn register(
         return Err(Failure(StatusCode::CONFLICT, "Already logged in."));
     }
     let (email, password) = input.validate()?;
-    let slot = HASH_SLOTS.try_acquire().map_err(|_| BUSY)?;
-    let hash = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+    throttle(&app.pool, "global", 60, 1).await?;
+    let hash = password_job(move || {
         bcrypt::hash(password, if cfg!(test) { 4 } else { bcrypt::DEFAULT_COST })
     })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or(BUSY)?;
+    .await?;
     let mut tx = app.pool.begin().await?;
     revoke(&mut tx, &current).await?;
     sqlx::query(
@@ -192,21 +220,27 @@ pub async fn login(
 ) -> Result<Response, Failure> {
     let current = session(&app.pool, &headers).await?;
     let (email, password) = input.validate()?;
+    throttle(&app.pool, "global", 60, 1).await?;
     let account = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT id, password_hash FROM learners WHERE email = $1",
     )
     .bind(email)
     .fetch_optional(&app.pool)
     .await?;
-    let _slot = HASH_SLOTS.try_acquire().map_err(|_| BUSY)?;
     let Some((id, hash)) = account else {
         return Err(invalid_login());
     };
-    if !laravel::hash::check(password, hash).await {
+    let scope = id.to_string();
+    throttle(&app.pool, &scope, 5, 5).await?;
+    if !password_job(move || bcrypt::verify(password, &hash)).await? {
         return Err(invalid_login());
     }
     let mut tx = app.pool.begin().await?;
     revoke(&mut tx, &current).await?;
+    sqlx::query("DELETE FROM auth_limits WHERE scope = $1")
+        .bind(scope)
+        .execute(&mut *tx)
+        .await?;
     let cookie = issue(&mut tx, id).await?;
     tx.commit().await?;
     Ok(changed(cookie))

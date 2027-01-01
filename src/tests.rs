@@ -327,3 +327,120 @@ async fn failed_generations_leave_no_partial_path_and_allow_retry() {
         .await
         .has_count("paths", 1);
 }
+
+async fn review_question(pool: &PgPool, prompt: &str) -> Uuid {
+    sqlx::query_scalar("INSERT INTO review_questions VALUES (gen_random_uuid(), $1) RETURNING id")
+        .bind(prompt)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn attempt(pool: &PgPool, id: Uuid, learner: Uuid, question: Uuid, grade: &str, at: &str) {
+    sqlx::query(
+        "INSERT INTO review_attempts (id, learner_id, question_id, grade, attempted_at)
+         VALUES ($1, $2, $3, $4, $5::text::timestamptz) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(learner)
+    .bind(question)
+    .bind(grade)
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reviews_follow_recall_and_ignore_retried_attempts() {
+    let db = pool().await;
+    let learner: Uuid = sqlx::query_scalar("INSERT INTO learners DEFAULT VALUES RETURNING id")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let question = review_question(&db, "What is mass?").await;
+    let first = Uuid::new_v4();
+    let submit = || {
+        attempt(
+            &db,
+            first,
+            learner,
+            question,
+            "correct",
+            "2027-01-01 12:00Z",
+        )
+    };
+    tokio::join!(submit(), submit());
+    for (grade, at, interval, repetitions, ease) in [
+        ("correct", "2027-01-02 12:00Z", 6, 2, 270),
+        ("correct", "2027-01-08 12:00Z", 16, 3, 280),
+        ("partial", "2027-01-24 12:00Z", 1, 0, 248),
+        ("correct", "2027-01-25 12:00Z", 1, 1, 258),
+        ("incorrect", "2027-01-26 12:00Z", 1, 0, 178),
+        ("incorrect", "2027-01-27 12:00Z", 1, 0, 130),
+    ] {
+        attempt(&db, Uuid::new_v4(), learner, question, grade, at).await;
+        submit().await;
+        let stored: (i32, i32, i32, bool) = sqlx::query_as(
+            "SELECT interval_days, repetitions, (ease * 100)::int,
+                    due_at = $3::text::timestamptz + interval_days * interval '24 hours'
+             FROM review_schedules WHERE learner_id = $1 AND question_id = $2",
+        )
+        .bind(learner)
+        .bind(question)
+        .bind(at)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored, (interval, repetitions, ease, true));
+    }
+}
+
+#[tokio::test]
+async fn review_queue_is_due_first_at_the_boundary_and_private_across_refreshes() {
+    let db = pool().await;
+    let app = router(App {
+        pool: db.clone(),
+        gemini: Gemini::new(db.clone(), None).unwrap(),
+    });
+    let home = send(&app, "/", "", Value::Null).await;
+    let guest = cookie(&home);
+    page(home).await.equals("nextReview", Value::Null);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, guest.parse().unwrap());
+    let (learner, _, _) = auth::visit(&db, &headers).await.ok().unwrap();
+    let (other, _, _) = auth::visit(&db, &HeaderMap::new()).await.ok().unwrap();
+    let first = review_question(&db, "What is gravity?").await;
+    let second = review_question(&db, "What is weight?").await;
+    for (owner, question, at) in [
+        (other, second, "2000-01-01 00:00Z"),
+        (learner, second, "2000-01-03 00:00Z"),
+        (learner, first, "2000-01-02 00:00Z"),
+    ] {
+        attempt(&db, Uuid::new_v4(), owner, question, "incorrect", at).await;
+    }
+
+    let reopened = pool().await;
+    for (at, expected) in [
+        ("2000-01-02 23:59:59.999999Z", vec![]),
+        ("2000-01-03 00:00Z", vec![first]),
+        ("2000-01-04 00:00Z", vec![first, second]),
+    ] {
+        let due: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM due_reviews($1, $2::text::timestamptz)")
+                .bind(learner)
+                .bind(at)
+                .fetch_all(&reopened)
+                .await
+                .unwrap();
+        assert_eq!(due, expected);
+    }
+    for _ in 0..2 {
+        page(send(&app, "/", &guest, Value::Null).await)
+            .await
+            .equals(
+                "nextReview",
+                json!({"id":first, "prompt":"What is gravity?"}),
+            );
+    }
+}

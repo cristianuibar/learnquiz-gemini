@@ -1,3 +1,4 @@
+mod file_search;
 pub mod grade;
 pub mod quiz;
 mod speech;
@@ -31,7 +32,8 @@ pub struct Gemini {
     endpoint: String,
     speech_endpoint: Option<String>,
     key: Option<HeaderValue>,
-    user_limit: i64,
+    pub(crate) file_search: bool,
+    pub(crate) user_limit: i64,
     global_limit: i64,
     backoff: Duration,
 }
@@ -119,6 +121,7 @@ impl Gemini {
         if gemini.available() && env::var("GEMINI_TTS_ENABLED").as_deref() == Ok("true") {
             gemini.speech_endpoint = Some(speech::ENDPOINT.into());
         }
+        gemini.file_search = env::var("GEMINI_FILE_SEARCH").as_deref() == Ok("true");
         Ok(gemini)
     }
 
@@ -133,6 +136,7 @@ impl Gemini {
             endpoint: ENDPOINT.into(),
             speech_endpoint: None,
             key,
+            file_search: false,
             user_limit: daily_limit("GEMINI_USER_DAILY_CENTS", 150)?,
             global_limit: daily_limit("GEMINI_GLOBAL_DAILY_CENTS", 2000)?,
             backoff: Duration::from_millis(250),
@@ -185,9 +189,9 @@ impl Gemini {
         tx.commit().await.map_err(|_| Error::Unavailable)
     }
 
-    pub async fn generate(&self, learner: Uuid, source: Source) -> Result<LearningPath, Error> {
+    pub async fn generate(&self, learner: Uuid, source: &Source) -> Result<LearningPath, Error> {
         let (topic, part, instruction, micros) = match source {
-            Source::Topic(topic) if !valid_topic(&topic) => return Err(Error::Unavailable),
+            Source::Topic(topic) if !valid_topic(topic) => return Err(Error::Unavailable),
             Source::Topic(topic) => (
                 Some(topic.clone()),
                 json!({"text": topic}),
@@ -324,7 +328,7 @@ mod tests {
         let first = Uuid::new_v4();
         assert_eq!(
             gemini
-                .generate(first, Source::Topic("Gravity".into()))
+                .generate(first, &Source::Topic("Gravity".into()))
                 .await
                 .unwrap_err(),
             Error::Budget
@@ -334,9 +338,10 @@ mod tests {
         gemini.user_limit = 2_000;
         let learner = Uuid::new_v4();
         for (first, second) in [(learner, learner), (Uuid::new_v4(), Uuid::new_v4())] {
+            let topic = Source::Topic("Gravity".into());
             let pair = tokio::join!(
-                gemini.generate(first, Source::Topic("Gravity".into())),
-                gemini.generate(second, Source::Topic("Gravity".into()))
+                gemini.generate(first, &topic),
+                gemini.generate(second, &topic)
             );
             assert!(
                 matches!(
@@ -361,7 +366,7 @@ mod tests {
         }
         let gemini = Gemini::from_env(crate::tests::pool().await).unwrap();
         gemini
-            .generate(Uuid::new_v4(), Source::Topic("Gravity".into()))
+            .generate(Uuid::new_v4(), &Source::Topic("Gravity".into()))
             .await
             .unwrap();
     }

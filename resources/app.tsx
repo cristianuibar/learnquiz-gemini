@@ -8,12 +8,14 @@ type SavedPath = { id: string, topic: string }
 type HomeProps = {
   email: string | null
   geminiAvailable: boolean
+  fileSearchAvailable: boolean
+  fileIndexed: boolean
   nextReview: { id: string, prompt: string } | null
   paths: SavedPath[]
   path: SavedPath & { fromDocument: boolean, lessons: { title: string, objective: string }[] } | null
 }
 
-async function post(path: string, data: Record<string, string> | File, signal?: AbortSignal) {
+async function post(path: string, data: Record<string, string | number> | File, signal?: AbortSignal) {
   const response = await fetch(path, {
     signal,
     method: 'POST',
@@ -101,9 +103,10 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
   </>
 }
 
-function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
+function NewPath({ geminiAvailable, fileSearchAvailable }: Pick<HomeProps, 'geminiAvailable' | 'fileSearchAvailable'>) {
   const [topic, setTopic] = useState('')
   const [file, setFile] = useState<File | null>(null)
+  const [consent, setConsent] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -121,9 +124,12 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
     setBusy(true)
     setError('')
     try {
-      const response = file ? await post('/paths/document', file) : await post('/paths', { topic: topic.trim() })
-      const { id } = await response.json()
-      window.location.assign(`/paths/${id}`)
+      const index = file && fileSearchAvailable && consent
+      const response = file
+        ? await post(index ? '/paths/document?index=true' : '/paths/document', file)
+        : await post('/paths', { topic: topic.trim() })
+      const { id, indexed } = await response.json()
+      window.location.assign(`/paths/${id}${index && !indexed ? '#index-failed' : ''}`)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Please try again.')
       setBusy(false)
@@ -137,12 +143,18 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
       {file && <p id="file-privacy" className="mb-3 text-sm" role="status">
         When you create a path, LearnQuiz sends the file to Google Gemini and discards the original.
       </p>}
+      {file && fileSearchAvailable && <label className="mb-4 flex items-start gap-3 text-left text-sm">
+        <input type="checkbox" className="mt-0.5 size-5! shrink-0 p-0! accent-(--violet)" disabled={busy}
+          checked={consent} onChange={event => setConsent(event.target.checked)} />
+        Let Google store a machine transcript for cited answers. LearnQuiz requests deletion after 7 days or when I remove it.
+      </label>}
       <div className="topic flex flex-col gap-2 sm:flex-row">
         {file ? <div className="flex min-w-0 flex-1 items-center gap-3 px-3 py-2">
           <span className="truncate" dir="auto">{file.name}</span>
           <button type="button" disabled={busy} onClick={() => {
             if (picker.current) picker.current.value = ''
             setFile(null)
+            setConsent(false)
             setError('')
           }}>Remove</button>
         </div> : <input aria-label="Topic" required placeholder="Enter a topic" value={topic}
@@ -162,6 +174,7 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
           <input type="file" ref={picker} className="sr-only" accept="application/pdf,image/jpeg,image/png"
             aria-describedby="upload-details" disabled={busy} onChange={event => {
               setFile(event.target.files?.[0] ?? null)
+              setConsent(false)
               setError('')
             }} />
         </label>
@@ -381,7 +394,66 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
   </ol>
 }
 
-function Home({ email, geminiAvailable, nextReview, paths, path }: HomeProps) {
+function FileSearch({ path, available }: { path: NonNullable<HomeProps['path']>, available: boolean }) {
+  const [position, setPosition] = useState(1)
+  const [question, setQuestion] = useState('')
+  const [result, setResult] = useState<{ answer: string, passage: string } | null>(null)
+  const [busy, setBusy] = useState<'ask' | 'remove' | null>(null)
+  const [removed, setRemoved] = useState(false)
+  const [error, setError] = useState('')
+
+  async function request(action: 'ask' | 'remove') {
+    setBusy(action)
+    setError('')
+    setResult(null)
+    try {
+      const response = await post(`/files/${path.id}/${action}`, action === 'ask' ? { question: question.trim(), position } : {})
+      if (action === 'ask') setResult(await response.json())
+      else setRemoved(true)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Please try again.')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (removed) return <p role="status" className="mt-6">Transcript removed. Your lessons are still saved.</p>
+
+  return <div className="mt-8 grid gap-4">
+    {available && <form className="grid gap-4" onSubmit={event => {
+      event.preventDefault()
+      if (!busy && question.trim()) request('ask')
+    }} onChange={() => {
+      setResult(null)
+      setError('')
+    }}>
+      <label className="grid min-w-0 gap-2">Lesson
+        <select className="min-w-0 rounded-[.875rem] border border-[#ccc6d8] bg-white p-3.5"
+          value={position} disabled={!!busy} onChange={event => setPosition(Number(event.target.value))}>
+          {path.lessons.map(({ title }, index) => <option key={index} value={index + 1}>{index + 1}. {title}</option>)}
+        </select>
+      </label>
+      <label className="grid gap-2">Ask about this lesson
+        <input className="border border-[#ccc6d8] bg-white" required maxLength={500}
+          value={question} disabled={!!busy} onChange={event => setQuestion(event.target.value)} />
+      </label>
+      <button className="primary justify-self-start" disabled={!!busy || !question.trim()}>
+        {busy === 'ask' ? 'Searching transcript…' : 'Ask question'}
+      </button>
+    </form>}
+    {result && <div role="status" className="whitespace-pre-line">
+      <p>{result.answer}</p>
+      <h3 className="mt-4 font-bold">From the machine transcript</h3>
+      <blockquote className="mt-2 border-l-2 border-(--violet) pl-3">“{result.passage}”</blockquote>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    <button className="secondary justify-self-start" disabled={!!busy} onClick={() => request('remove')}>
+      {busy === 'remove' ? 'Removing…' : 'Remove indexed transcript'}
+    </button>
+  </div>
+}
+
+function Home({ email, geminiAvailable, fileSearchAvailable, fileIndexed, nextReview, paths, path }: HomeProps) {
   return <>
     <header className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-10">
       <a href="/" className="flex items-center gap-2 text-xl font-bold tracking-tight">
@@ -396,8 +468,11 @@ function Home({ email, geminiAvailable, nextReview, paths, path }: HomeProps) {
       {path ? <article className="mx-auto max-w-xl text-left">
         <a href="/" className="font-semibold text-(--violet) hover:underline">← New topic</a>
         <h1 className="mt-6 text-4xl! sm:text-6xl!">{path.topic}</h1>
+        {fileIndexed && <FileSearch key={`file-${path.id}`} path={path} available={fileSearchAvailable} />}
+        {path.fromDocument && !fileIndexed && window.location.hash === '#index-failed' &&
+          <p className="mt-6" role="status">We couldn’t index the transcript for questions. Your lessons are saved and ready to use.</p>}
         <Lessons key={path.id} path={path} geminiAvailable={geminiAvailable} />
-      </article> : <NewPath geminiAvailable={geminiAvailable} />}
+      </article> : <NewPath geminiAvailable={geminiAvailable} fileSearchAvailable={fileSearchAvailable} />}
       {!path && <section aria-labelledby="review" className="mx-auto mt-12 max-w-xl text-left">
         <h2 id="review">Next review</h2>
         <p className="mt-4 whitespace-pre-wrap">{nextReview?.prompt ?? 'No reviews due right now.'}</p>

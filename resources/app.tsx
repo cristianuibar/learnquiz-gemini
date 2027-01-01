@@ -4,8 +4,13 @@ import { createRoot } from 'react-dom/client'
 import './app.css'
 import book from './book.svg'
 
-type HomeProps = { email: string | null, geminiAvailable: boolean }
-type Preview = { title: string, objective: string }
+type SavedPath = { id: string, topic: string }
+type HomeProps = {
+  email: string | null
+  geminiAvailable: boolean
+  paths: SavedPath[]
+  path: SavedPath & { lessons: { title: string, objective: string }[] } | null
+}
 
 async function post(path: string, data: Record<string, string>) {
   const response = await fetch(path, {
@@ -33,7 +38,8 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
     setError('')
     try {
       await post(path, data)
-      window.location.reload()
+      if (path === '/register') window.location.reload()
+      else window.location.assign('/')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Please try again.')
       setBusy(false)
@@ -93,9 +99,8 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
   </>
 }
 
-function Home({ email, geminiAvailable }: HomeProps) {
+function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
   const [topic, setTopic] = useState('')
-  const [preview, setPreview] = useState<Preview>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -107,50 +112,68 @@ function Home({ email, geminiAvailable }: HomeProps) {
     }
     setBusy(true)
     setError('')
-    setPreview(undefined)
     try {
-      const response = await post('/preview', { topic: topic.trim() })
-      setPreview(await response.json())
+      const response = await post('/paths', { topic: topic.trim() })
+      const { id } = await response.json()
+      window.location.assign(`/paths/${id}`)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Please try again.')
-    } finally {
       setBusy(false)
     }
   }
 
   return <>
+    <img className="mx-auto mb-7 w-48 sm:w-60" src={book} alt="" />
+    <h1>What do you want<br /> to <em>learn?</em></h1>
+    <form className="topic mx-auto mt-10 flex max-w-xl flex-col gap-2 sm:flex-row" onSubmit={submit}>
+      <input aria-label="Topic" required placeholder="Enter a topic" value={topic}
+        disabled={!geminiAvailable || busy}
+        onChange={event => {
+          setTopic(event.target.value)
+          setError('')
+        }} />
+      <button className="primary shrink-0" disabled={!geminiAvailable || busy || !topic.trim()}>
+        {busy ? 'Creating…' : error ? 'Try again' : 'Create path'}
+      </button>
+    </form>
+    {!geminiAvailable && <p className="mt-4">Creating new paths is currently unavailable.</p>}
+    {error && <p className="mt-4" role="alert">{error}</p>}
+  </>
+}
+
+function Home({ email, geminiAvailable, paths, path }: HomeProps) {
+  return <>
     <header className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-10">
-      <div className="flex items-center gap-2 text-xl font-bold tracking-tight">
+      <a href="/" className="flex items-center gap-2 text-xl font-bold tracking-tight">
         <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" fill="var(--violet)">
           <path d="M1 4q8 0 13 5v18Q9 22 1 22zm28 0q-8 0-13 5v18q5-5 13-5z"/>
         </svg>
         LearnQuiz Gemini
-      </div>
+      </a>
       <Account email={email} />
     </header>
-    <main className="mx-auto max-w-3xl px-5 pt-[8vh] pb-12 text-center">
-      <img className="mx-auto mb-7 w-48 sm:w-60" src={book} alt="" />
-      <h1>What do you want<br /> to <em>learn?</em></h1>
-      <form className="topic mx-auto mt-10 flex max-w-xl flex-col gap-2 sm:flex-row" onSubmit={submit}>
-        <input aria-label="Topic" required placeholder="Enter a topic" value={topic}
-          disabled={!geminiAvailable || busy}
-          onChange={event => {
-            setTopic(event.target.value)
-            setPreview(undefined)
-            setError('')
-          }} />
-        <button className="primary shrink-0" disabled={!geminiAvailable || busy || !topic.trim()}>
-          {busy ? 'Preparing…' : 'Preview lesson'}
-        </button>
-      </form>
-      {!geminiAvailable && <p className="mt-4">Lesson previews are offline. Gemini isn’t configured.</p>}
-      {error && <p className="mt-4" role="alert">{error}</p>}
-      <div aria-live="polite">
-        {preview && <article className="mx-auto mt-8 max-w-xl text-left wrap-anywhere">
-          <h2>{preview.title}</h2>
-          <p className="mt-2 text-lg">{preview.objective}</p>
-        </article>}
-      </div>
+    <main className="mx-auto max-w-3xl px-5 pt-[8vh] pb-12 text-center wrap-anywhere">
+      {path ? <article className="mx-auto max-w-xl text-left">
+        <a href="/" className="font-semibold text-(--violet) hover:underline">← New topic</a>
+        <h1 className="mt-6 text-4xl! sm:text-6xl!">{path.topic}</h1>
+        <ol className="mt-10 list-decimal space-y-8 pl-10 marker:font-bold marker:text-(--violet)">
+          {path.lessons.map((lesson, index) => <li key={index} className="pl-2">
+            <h2>{lesson.title}</h2>
+            <p className="mt-2 text-lg">{lesson.objective}</p>
+          </li>)}
+        </ol>
+      </article> : <NewPath geminiAvailable={geminiAvailable} />}
+      {paths.length > 0 && <nav aria-labelledby="saved" className="mx-auto mt-12 max-w-xl text-left">
+        <h2 id="saved">Saved paths</h2>
+        <ul className="mt-4 divide-y divide-[#ded9e8]">
+          {paths.map(saved => <li key={saved.id}>
+            <a href={`/paths/${saved.id}`} aria-current={path?.id === saved.id ? 'page' : undefined}
+              className="block py-3 font-semibold text-(--violet) hover:underline aria-[current=page]:underline">
+              {saved.topic}
+            </a>
+          </li>)}
+        </ul>
+      </nav>}
     </main>
   </>
 }

@@ -5,16 +5,17 @@ mod tests;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use gemini::Gemini;
 use laravel::inertia::{Config, Inertia};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 #[derive(Clone)]
 struct App {
@@ -41,7 +42,8 @@ fn router(app: App) -> Router {
         .route("/register", post(auth::register))
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
-        .route("/preview", post(preview))
+        .route("/paths", post(create_path))
+        .route("/paths/{id}", get(home))
         .layer(DefaultBodyLimit::max(4096))
         .layer(inertia::axum::InertiaLayer::new(config))
         .nest_service(
@@ -65,16 +67,46 @@ impl From<sqlx::Error> for Failure {
     }
 }
 
+#[derive(Serialize, sqlx::FromRow)]
+struct SavedPath {
+    id: Uuid,
+    topic: String,
+}
+
 async fn home(
     State(app): State<App>,
     headers: HeaderMap,
     inertia: Inertia,
+    requested: Option<Path<Uuid>>,
 ) -> Result<Response, Failure> {
-    let (email, cookie) = auth::visit(&app.pool, &headers).await?;
+    let (learner, email, cookie) = auth::visit(&app.pool, &headers).await?;
+    let paths = sqlx::query_as::<_, SavedPath>(
+        "SELECT id, topic FROM learning_paths WHERE learner_id = $1 ORDER BY created_at DESC, id",
+    )
+    .bind(learner)
+    .fetch_all(&app.pool)
+    .await?;
+    let path = if let Some(Path(id)) = requested {
+        let saved = paths
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or(Failure(StatusCode::NOT_FOUND, "Path not found."))?;
+        let lessons = sqlx::query_as::<_, gemini::Lesson>(
+            "SELECT title, objective FROM lessons WHERE path_id = $1 ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&app.pool)
+        .await?;
+        Some(json!({"id": id, "topic": saved.topic, "lessons": lessons}))
+    } else {
+        None
+    };
     let page = inertia.render(
         "Home",
         json!({
             "email": email,
+            "paths": paths,
+            "path": path,
             "geminiAvailable": app.gemini.available()
         }),
     );
@@ -93,23 +125,23 @@ struct Topic {
     topic: String,
 }
 
-async fn preview(
+async fn create_path(
     State(app): State<App>,
     headers: HeaderMap,
     Json(input): Json<Topic>,
-) -> Result<Json<gemini::Preview>, Failure> {
+) -> Result<impl IntoResponse, Failure> {
     let learner = auth::session(&app.pool, &headers).await?;
     let topic = input.topic.trim();
-    if topic.is_empty() || topic.chars().count() > 200 {
+    if topic.is_empty() || topic.contains(char::is_control) || topic.chars().count() > 200 {
         return Err(Failure(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Enter a topic of up to 200 characters.",
         ));
     }
-    app.gemini
-        .preview(learner.id, topic)
+    let lessons = app
+        .gemini
+        .generate(learner.id, topic)
         .await
-        .map(Json)
         .map_err(|error| match error {
             gemini::Error::Budget => Failure(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -117,11 +149,33 @@ async fn preview(
             ),
             gemini::Error::Unavailable => Failure(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Lesson previews are unavailable right now.",
+                "Creating new paths is currently unavailable.",
             ),
             gemini::Error::Upstream => Failure(
                 StatusCode::BAD_GATEWAY,
-                "Couldn't create a preview. Please try again.",
+                "Couldn't create a path. Please try again.",
             ),
-        })
+        })?;
+
+    let mut tx = app.pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO learning_paths (learner_id, topic) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(learner.id)
+    .bind(topic)
+    .fetch_one(&mut *tx)
+    .await?;
+    for (position, lesson) in (1_i16..).zip(lessons) {
+        sqlx::query(
+            "INSERT INTO lessons (path_id, position, title, objective) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(position)
+        .bind(lesson.title)
+        .bind(lesson.objective)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
 }

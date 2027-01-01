@@ -1,0 +1,30 @@
+[package]
+name = "learnquiz-gemini"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bcrypt = "0.19"
+cookie = "0.18"
+email_address = { version = "0.3", default-features = false }
+inertia = { package = "inertia-laravel-rust", version = "0.1.2", default-features = false, features = ["axum"] }
+laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-postgres", "inertia"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "migrate", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = 0

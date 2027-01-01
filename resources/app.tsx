@@ -1,5 +1,5 @@
 import { createInertiaApp } from '@inertiajs/react'
-import { useRef, useState, type SubmitEvent } from 'react'
+import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import './app.css'
 import book from './book.svg'
@@ -13,8 +13,9 @@ type HomeProps = {
   path: SavedPath & { fromDocument: boolean, lessons: { title: string, objective: string }[] } | null
 }
 
-async function post(path: string, data: Record<string, string> | File) {
+async function post(path: string, data: Record<string, string> | File, signal?: AbortSignal) {
   const response = await fetch(path, {
+    signal,
     method: 'POST',
     mode: 'same-origin',
     headers: { 'Content-Type': data instanceof File ? 'application/octet-stream' : 'application/json', 'X-LearnQuiz': '1' },
@@ -180,9 +181,77 @@ type Result = {
   answer: string
   grade: keyof typeof verdicts
   feedback: string
+  speechUrl?: string
   sources?: { title: string, uri: string }[]
   suggestions?: string
   next: Question | null
+}
+
+function ReadAloud({ url }: { url: string }) {
+  const [audio] = useState(() => typeof Audio === 'function' && typeof AbortController === 'function'
+    && typeof URL.createObjectURL === 'function' ? new Audio() : null)
+  const request = useRef<AbortController | null>(null)
+  const [state, setState] = useState<'idle' | 'loading' | 'ready' | 'playing' | 'error'>('idle')
+
+  useEffect(() => {
+    if (!audio) return
+    const release = () => {
+      request.current?.abort()
+      audio.pause()
+      if (audio.src) URL.revokeObjectURL(audio.src)
+      audio.removeAttribute('src')
+      audio.load()
+      setState('idle')
+    }
+    audio.onended = () => setState('idle')
+    audio.onerror = () => {
+      release()
+      setState('error')
+    }
+    window.addEventListener('pagehide', release)
+    return () => {
+      window.removeEventListener('pagehide', release)
+      audio.onended = audio.onerror = null
+      release()
+    }
+  }, [audio])
+
+  if (!audio?.canPlayType('audio/wav')) return null
+
+  async function toggle() {
+    if (!audio) return
+    if (state === 'loading' || state === 'playing') {
+      request.current?.abort()
+      audio.pause()
+      if (audio.src) audio.currentTime = 0
+      setState('idle')
+      return
+    }
+    const controller = new AbortController()
+    request.current = controller
+    setState('loading')
+    try {
+      if (!audio.src) {
+        const response = await post(url, {}, controller.signal)
+        const clip = await response.blob()
+        if (controller.signal.aborted) return
+        audio.src = URL.createObjectURL(clip)
+      }
+      await audio.play()
+      if (!controller.signal.aborted) setState('playing')
+    } catch (error) {
+      if (controller.signal.aborted) return
+      setState(audio.src && error instanceof DOMException && error.name === 'NotAllowedError' ? 'ready' : 'error')
+    }
+  }
+
+  return <>
+    <button type="button" className="secondary justify-self-start" onClick={toggle}>
+      {state === 'loading' ? 'Stop loading audio' : state === 'playing' ? 'Stop reading' :
+        state === 'ready' ? 'Play audio' : 'Read aloud'}
+    </button>
+    {state === 'error' && <p role="alert">Couldn’t play the explanation.</p>}
+  </>
 }
 
 function safeStyle(css: string) {
@@ -277,6 +346,7 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
                 <h3 className="text-lg font-bold" tabIndex={-1} ref={node => node?.focus()}>{verdicts[result.grade]}</h3>
                 <p className="mt-1">{result.feedback}</p>
               </div>
+              {result.speechUrl && <ReadAloud key={question.id} url={result.speechUrl} />}
               <div>
                 <h3 className="font-bold">Verified answer</h3>
                 <p className="mt-1 whitespace-pre-line">{result.answer}</p>

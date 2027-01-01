@@ -1,5 +1,6 @@
 pub mod grade;
 pub mod quiz;
+mod speech;
 
 use std::{env, time::Duration};
 
@@ -28,6 +29,7 @@ pub struct Gemini {
     pool: PgPool,
     client: Client,
     endpoint: String,
+    speech_endpoint: Option<String>,
     key: Option<HeaderValue>,
     user_limit: i64,
     global_limit: i64,
@@ -113,7 +115,11 @@ impl Gemini {
             .filter(|value| !value.trim().is_empty())
             .map(|value| HeaderValue::from_str(value.trim()))
             .transpose()?;
-        Self::new(pool, key)
+        let mut gemini = Self::new(pool, key)?;
+        if gemini.available() && env::var("GEMINI_TTS_ENABLED").as_deref() == Ok("true") {
+            gemini.speech_endpoint = Some(speech::ENDPOINT.into());
+        }
+        Ok(gemini)
     }
 
     pub(crate) fn new(pool: PgPool, key: Option<HeaderValue>) -> anyhow::Result<Self> {
@@ -125,6 +131,7 @@ impl Gemini {
                 .retry(reqwest::retry::never())
                 .build()?,
             endpoint: ENDPOINT.into(),
+            speech_endpoint: None,
             key,
             user_limit: daily_limit("GEMINI_USER_DAILY_CENTS", 150)?,
             global_limit: daily_limit("GEMINI_GLOBAL_DAILY_CENTS", 2000)?,
@@ -275,6 +282,12 @@ impl Gemini {
 }
 
 fn candidate_text(candidate: &Value) -> Result<&str, Error> {
+    candidate_part(candidate)?["text"]
+        .as_str()
+        .ok_or(Error::Upstream)
+}
+
+fn candidate_part(candidate: &Value) -> Result<&Value, Error> {
     if candidate["finishReason"] != "STOP" {
         return Err(Error::Upstream);
     }
@@ -284,7 +297,7 @@ fn candidate_text(candidate: &Value) -> Result<&str, Error> {
     let [part] = parts.as_slice() else {
         return Err(Error::Upstream);
     };
-    part["text"].as_str().ok_or(Error::Upstream)
+    Ok(part)
 }
 
 #[cfg(test)]

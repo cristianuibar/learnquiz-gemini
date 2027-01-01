@@ -8,6 +8,7 @@ type SavedPath = { id: string, topic: string }
 type HomeProps = {
   email: string | null
   geminiAvailable: boolean
+  nextReview: { id: string, prompt: string } | null
   paths: SavedPath[]
   path: SavedPath & { lessons: { title: string, objective: string }[] } | null
 }
@@ -141,7 +142,7 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
   </>
 }
 
-function Home({ email, geminiAvailable, paths, path }: HomeProps) {
+function Home({ email, geminiAvailable, nextReview, paths, path }: HomeProps) {
   return <>
     <header className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-10">
       <a href="/" className="flex items-center gap-2 text-xl font-bold tracking-tight">
@@ -163,6 +164,10 @@ function Home({ email, geminiAvailable, paths, path }: HomeProps) {
           </li>)}
         </ol>
       </article> : <NewPath geminiAvailable={geminiAvailable} />}
+      {!path && <section aria-labelledby="review" className="mx-auto mt-12 max-w-xl text-left">
+        <h2 id="review">Next review</h2>
+        <p className="mt-4 whitespace-pre-wrap">{nextReview?.prompt ?? 'No reviews due right now.'}</p>
+      </section>}
       {paths.length > 0 && <nav aria-labelledby="saved" className="mx-auto mt-12 max-w-xl text-left">
         <h2 id="saved">Saved paths</h2>
         <ul className="mt-4 divide-y divide-[#ded9e8]">

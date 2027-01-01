@@ -101,12 +101,22 @@ async fn home(
     } else {
         None
     };
+    let next_review = if path.is_none() {
+        sqlx::query_as::<_, (Uuid, String)>("SELECT id, prompt FROM due_reviews($1) LIMIT 1")
+            .bind(learner)
+            .fetch_optional(&app.pool)
+            .await?
+            .map(|(id, prompt)| json!({"id": id, "prompt": prompt}))
+    } else {
+        None
+    };
     let page = inertia.render(
         "Home",
         json!({
             "email": email,
             "paths": paths,
             "path": path,
+            "nextReview": next_review,
             "geminiAvailable": app.gemini.available()
         }),
     );

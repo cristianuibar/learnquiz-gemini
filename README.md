@@ -33,6 +33,26 @@ The home page starts a guest session and lists only that learner’s paths, newe
 
 The server validates the whole response before opening a transaction for the path and its lessons. A failed write rolls back the whole path. If generation fails, the form keeps the topic for **Try again**. If the connection drops after commit, check **Saved paths** before retrying.
 
+## Spaced reviews
+
+The home page shows **Next review** or **No reviews due right now.** For the current session, `due_reviews(learner_id)` returns questions due at or before the database clock, earliest first, breaking ties by question UUID. Home reads only the first ID and prompt. Refreshing leaves the schedule unchanged.
+
+The scheduler takes trusted, completed attempts in chronological order. The question interface is just a UUID and prompt, so a quiz can use its existing question ID. Only seed questions the learner may access. Grading and answer submission are separate work. To try a review in a disposable local database, register as `review@example.org` and run this seed twice. The second run leaves the same question due.
+
+```sql
+INSERT INTO review_questions (id, prompt)
+VALUES ('00000000-0000-4000-8000-000000000001', 'What is the unit of force?')
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO review_attempts (id, learner_id, question_id, grade, attempted_at)
+SELECT '00000000-0000-4000-8000-000000000002', id,
+       '00000000-0000-4000-8000-000000000001', 'incorrect', now() - interval '25 hours'
+FROM learners WHERE email = 'review@example.org'
+ON CONFLICT (id) DO NOTHING;
+```
+
+Use the same attempt UUID on every retry. Each successful insert updates the learner’s schedule for that question in the same transaction. SM-2 maps `correct` to quality 5, `partial` to 2 and `incorrect` to 0. Only full recall advances the streak. The first two successes schedule 1 and 6 days. Later successes multiply the previous interval by the previous ease, rounded to the nearest day and capped at 36,500 days. Quality below 3 resets the streak and schedules one day. Ease starts at 2.5 and changes by +0.10, −0.32 or −0.80 respectively, with a floor of 1.3. Each day is 24 hours from the attempt time.
+
 ## Gemini and spending
 
 The Rust server sends the topic and a fixed instruction to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) using the official [generateContent REST API](https://ai.google.dev/api/generate-content). The server sends the topic as user data and never adds an email, session cookie or learner ID. Keep the key exclusively in the server process environment and out of frontend variables, files and Git.

@@ -143,15 +143,14 @@ impl Gemini {
         })
     }
 
-    #[cfg(test)]
-    pub fn mock(pool: PgPool, endpoint: String) -> Self {
-        Self {
+    pub fn mock(pool: PgPool, endpoint: String) -> anyhow::Result<Self> {
+        Ok(Self {
             endpoint,
             user_limit: i64::MAX,
             global_limit: i64::MAX,
             backoff: Duration::ZERO,
-            ..Self::new(pool, Some(HeaderValue::from_static("fixture"))).unwrap()
-        }
+            ..Self::new(pool, Some(HeaderValue::from_static("fixture")))?
+        })
     }
 
     pub fn available(&self) -> bool {

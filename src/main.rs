@@ -1,4 +1,5 @@
 mod auth;
+mod demo;
 mod document;
 mod file_search;
 mod gemini;
@@ -37,15 +38,21 @@ fn main() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn serve() -> anyhow::Result<()> {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
-    let gemini = Gemini::from_env(pool.clone())?;
-    sqlx::migrate!().run(&pool).await?;
+    let url = std::env::var("DATABASE_URL")?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8000").await?;
-    let app = App { pool, gemini };
-    if app.gemini.available() {
-        tokio::spawn(file_search::cleanup(app.clone()));
-    }
-    axum::serve(listener, router(app)).await?;
+    let app = if demo::enabled() {
+        demo::local(&url).await?
+    } else {
+        let pool = PgPool::connect(&url).await?;
+        let gemini = Gemini::from_env(pool.clone())?;
+        sqlx::migrate!().run(&pool).await?;
+        let app = App { pool, gemini };
+        if app.gemini.available() {
+            tokio::spawn(file_search::cleanup(app.clone()));
+        }
+        router(app)
+    };
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
@@ -104,6 +111,7 @@ async fn home(
     State(app): State<App>,
     headers: HeaderMap,
     inertia: Inertia,
+    demo: Option<Extension<demo::Demo>>,
     requested: Option<Path<Uuid>>,
 ) -> Result<Response, Failure> {
     let (learner, email, cookie) = auth::visit(&app.pool, &headers).await?;
@@ -139,12 +147,15 @@ async fn home(
     } else {
         None
     };
-    let next_review = if path.is_none() {
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, prompt FROM due_reviews($1) LIMIT 1")
-            .bind(learner)
-            .fetch_optional(&app.pool)
-            .await?
-            .map(|(id, prompt)| json!({"id": id, "prompt": prompt}))
+    let review = if path.is_none() {
+        sqlx::query_as::<_, (Uuid, String, bool, f64)>(
+            "SELECT q.id, q.prompt, s.due_at <= now(), extract(epoch FROM s.due_at)::float8
+             FROM review_schedules s JOIN review_questions q ON q.id = s.question_id
+             WHERE s.learner_id = $1 ORDER BY s.due_at, s.question_id LIMIT 1",
+        )
+        .bind(learner)
+        .fetch_optional(&app.pool)
+        .await?
     } else {
         None
     };
@@ -154,7 +165,9 @@ async fn home(
             "email": email,
             "paths": paths,
             "path": path,
-            "nextReview": next_review,
+            "demo": demo.is_some(),
+            "nextReview": review.as_ref().map(|(id, prompt, ..)| json!({"id": id, "prompt": prompt})),
+            "reviewAt": review.and_then(|(_, _, due, time)| (!due).then_some(time)),
             "geminiAvailable": app.gemini.available(),
             "fileSearchAvailable": app.gemini.search_available(),
             "fileIndexed": indexed

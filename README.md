@@ -22,6 +22,20 @@ Open [localhost:8000](http://localhost:8000) in a browser that permits Secure co
 
 A 30-day HttpOnly, Secure, SameSite=Lax cookie identifies the session. PostgreSQL stores a digest of its random token. Registration keeps the guest identity and rotates the token. Logging in switches to the existing account. Logout revokes the current session. Five failed logins within a five-minute window block further attempts for that account until the window expires. A successful login resets the account counter. Registration and login share a global limit of 60 attempts per minute. Email is a login identifier only. Email verification and recovery are outside this foundation.
 
+## Local guest demo
+
+After building the assets, stop the regular server and run `cargo run --locked -- --demo` with a local `DATABASE_URL` whose role may create schemas. Open [localhost:8000](http://localhost:8000). **Local demo** uses a separate `learnquiz_demo` schema, a separate session cookie and a loopback mock server. It uses no key. The questions, grading and links are samples. Opening a source or search link leaves the app. Live mode uses **Live generation with Gemini** when configured.
+
+For a 60–90 second walkthrough, use Tab and Enter or tap the controls.
+
+1. Choose **Start as a guest** to seed **The water cycle** for this guest. Open **Start quiz** for **From ocean to air**.
+2. Type `rain` and refresh. Check the restored answer to see why it should be `evaporation`. Show the explanation and sample source.
+3. Choose **Next question**, enter `sun` and check it. Choose **Finish & see review**. The first prompt returns with a review scheduled 24 hours after grading.
+4. To repeat, choose **Reset demo** on Home and confirm, then start again. Reset removes the current demo guest and their learning progress. It leaves registered accounts, other guests and spending records alone.
+5. On the last take, use **Create account** with disposable details. Refresh and check the same path and review time. Log out to start with a new guest. Stop the process and omit `--demo` to return to the regular app.
+
+Run `cargo test --locked demo_reset` with the disposable test database to repeat the seed, verify isolation and check the saved correction after registration.
+
 ## Saved paths
 
 The home page starts a guest session and lists only that learner’s paths, newest first. Keep the cookie to return as a guest. Registering preserves the paths. Logging in to a different account switches to its paths.
@@ -37,7 +51,9 @@ The server validates the whole response before opening a transaction for the pat
 
 For a typed topic, choose **Start quiz** under a lesson. `POST /quizzes/{path_id}/{position}` uses the session owner's stored objective to draft two short questions. For each draft, a separate Gemini request uses [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search?generate-content=true) to check the premise and answer. The server requires an affirmative verdict, the unchanged answer, a matching byte range covering that answer, an associated HTTPS web citation and Search Suggestions. It drops disputed and unsupported items. No verified questions returns 422. Budget or provider quota exhaustion returns 429 without saving a partial quiz.
 
-The server saves the supported drafts, their order, verification time and cited chunk indices together. It returns just the first question ID and prompt. Neither answers nor citations appear in page props. Both quiz routes require the session cookie and `X-LearnQuiz: 1`.
+The server saves the supported drafts, their order, verification time and cited chunk indices together. It returns just the first question ID and prompt. Neither answers nor citations appear in page props. Quiz routes require the session cookie and `X-LearnQuiz: 1`.
+
+The tab keeps the active question ID and draft in session storage for each path. On refresh, `GET /questions/{id}` returns the owner’s prompt and, only after grading, the submission and correction. It never calls Gemini or replays Search content. A failed request keeps the input available for retry. If the quiz expires, choose **Exit quiz** and start another.
 
 `POST /questions/{id}/answer` accepts `{"answer":"About 20 N"}` from the owner. Blank answers and answers over 500 characters return 422 before any spending. Gemini compares the submission to the stored question and verified statement. The server requires a structured grade (`correct`, `partial` or `incorrect`), feedback and an index from the citations supporting that statement. Invalid grades return 502 and leave the question open. The learner sees the explanation, verified answer, sources and Search Suggestions inline, then can advance to the next prompt.
 
@@ -53,11 +69,11 @@ After grading, use **Read aloud** with Enter or Space. The same button stops loa
 
 Speech is off by default. With a server key and `GEMINI_TTS_ENABLED=true`, the answer includes a `speechUrl`. The browser requests it only on activation. `POST /questions/{id}/speech` requires the session cookie and `X-LearnQuiz: 1`. During the quiz’s 30-minute window, the server sends only the grading explanation from the learner’s completed attempt (up to 500 characters) to [Gemini 3.8 Flash-Lite TTS](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash-lite-tts) using [single-speaker speech generation](https://ai.google.dev/gemini-api/docs/speech-generation?generate-content=true). It returns a private, non-cacheable WAV of at most 30 seconds.
 
-Run `cargo test --locked speech_is_private` against the disposable test database for mock playback responses and refusals. Before enabling speech in the demo, rehearse with an authorized key in a separate test environment. Check keyboard play, stop, replay and advancing during playback. Set the flag to `false` or unset it and restart the server to disable speech.
+Run `cargo test --locked speech_is_private` against the disposable test database for mock playback responses and refusals. The local mock demo leaves speech off. Check keyboard play, stop, replay and advancing during playback. Set the flag to `false` or unset it and restart the server to disable speech.
 
 ## Spaced reviews
 
-The home page shows **Next review** or **No reviews due right now.** For the current session, `due_reviews(learner_id)` returns questions due at or before the database clock, earliest first, breaking ties by question UUID. Home reads only the first ID and prompt. Refreshing leaves the schedule unchanged.
+After grading, **Next review** shows the learner’s earliest scheduled prompt and the local date and time, or **Due now** when it is due. The database breaks ties by question UUID. Refreshing leaves the schedule unchanged. `due_reviews(learner_id)` returns only questions due at or before the database clock.
 
 The scheduler takes trusted, completed attempts in chronological order. The first graded attempt adds the question UUID and prompt to the review queue. Only seed questions the learner may access. To try a review in a disposable local database, register as `review@example.org` and run this seed twice. The second run leaves the same question due.
 
@@ -77,7 +93,7 @@ Use the same attempt UUID on every retry. Each successful insert updates the lea
 
 ## PDFs and photos
 
-Choose one PDF, JPEG or PNG up to **5 MiB** and select **Create path**. Use an unlocked PDF with 1–10 pages or a clear photo up to 4096 pixels per side. Export a shorter PDF or crop the photo if it exceeds these limits. Remove the file to switch back to a typed topic.
+Choose one PDF, JPEG or PNG up to **5 MiB** and select **Start as a guest** or **Create path**. Use an unlocked PDF with 1–10 pages or a clear photo up to 4096 pixels per side. Export a shorter PDF or crop the photo if it exceeds these limits. Remove the file to switch back to a typed topic.
 
 `POST /paths/document` takes the raw file body with the same session cookie and `X-LearnQuiz: 1` header and returns the same path ID response. The server checks the bytes, parses the PDF page tree or decodes the image in memory, and rejects invalid uploads before spending. The server accepts three file requests at a time, including those waiting for Gemini. Each upload has 30 seconds to arrive. A separate process checks each PDF with a 192 MiB address space, three CPU seconds and a five-second deadline. PDF object and cross-reference streams are limited to 8 MiB each after decompression.
 

@@ -95,7 +95,7 @@ async fn start(
         .bind(lesson)
         .bind(quiz)
         .bind(position)
-        .bind(&question.prompt)
+        .bind(question.prompt)
         .bind(question.answer)
         .bind(question.indices)
         .fetch_one(&mut *tx)

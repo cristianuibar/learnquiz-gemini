@@ -142,6 +142,131 @@ function NewPath({ geminiAvailable }: Pick<HomeProps, 'geminiAvailable'>) {
   </>
 }
 
+type Question = { id: string, prompt: string }
+type Result = {
+  answer: string
+  sources: { title: string, uri: string }[]
+  suggestions: string
+  next: Question | null
+}
+
+function safeStyle(css: string) {
+  return !/\\|@(?!media\b)|:host/i.test(css)
+    && [...css.matchAll(/\b([\w-]+)\(/g)].every(([, name]) =>
+      /^(media|rgb|rgba|hsl|hsla|calc|var|min|max|clamp|translate[XY]?|scale|rotate|linear-gradient)$/i.test(name))
+}
+
+function searchSuggestions(html: string) {
+  const template = document.createElement('template')
+  template.innerHTML = html
+  const markup = template.content
+  for (const element of markup.querySelectorAll('*')) {
+    if (!/^(style|div|span|a|svg|g|path|circle|rect|defs|clipPath|title|linearGradient|stop)$/.test(element.localName)) return
+    if (element.localName === 'style' && (element.children.length || !safeStyle(element.textContent))) return
+    for (const { name, value } of element.attributes) {
+      if (name === 'href' && element.localName === 'a') {
+        if (!/^https:\/\/([a-z0-9-]+\.)*google\.com\//i.test(value)) return
+      } else if (name === 'target') {
+        if (!/^_(blank|self)$/i.test(value)) return
+      } else if (name === 'rel') {
+        if (/(^|\s)opener(\s|$)/i.test(value)) return
+      } else if (name === 'style' || name === 'fill' || name === 'stroke') {
+        if (!safeStyle(value)) return
+      } else if (name === 'clip-path') {
+        if (!/^url\(#[\w-]+\)$/.test(value)) return
+      } else if (!/^(id|class|dir|lang|aria-label|aria-hidden|role|tabindex|title|xmlns|xmlns:xlink|viewBox|enable-background|focusable|preserveAspectRatio|width|height|d|fill-rule|clip-rule|stroke-width|stroke-linecap|stroke-linejoin|opacity|x|y|cx|cy|r|rx|ry|transform|offset|stop-color)$/.test(name)) return
+    }
+  }
+  if (markup.querySelector('a[href]')) return markup
+}
+
+function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path']>, geminiAvailable: boolean }) {
+  const [active, setActive] = useState<number | null>(null)
+  const [question, setQuestion] = useState<Question | null>(null)
+  const [answer, setAnswer] = useState('')
+  const [result, setResult] = useState<(Result & { markup: DocumentFragment }) | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  function advance(next: Question | null) {
+    setQuestion(next)
+    if (!next) setActive(null)
+    setAnswer('')
+    setResult(null)
+    setError('')
+  }
+
+  async function request(index: number) {
+    setActive(index)
+    setBusy(true)
+    setError('')
+    try {
+      if (!question) {
+        const response = await post(`/quizzes/${path.id}/${index + 1}`, {})
+        setQuestion(await response.json())
+      } else {
+        const response = await post(`/questions/${question.id}/answer`, { answer: answer.trim() })
+        const data: Result = await response.json()
+        const markup = searchSuggestions(data.suggestions)
+        if (!markup || !data.sources.length || data.sources.some(source => !/^https:\/\//i.test(source.uri))) {
+          throw new Error('Couldn’t display the verified answer with its sources. Please restart the quiz.')
+        }
+        setResult({ ...data, markup })
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <ol className="mt-10 list-decimal space-y-8 pl-10 marker:font-bold marker:text-(--violet)">
+    {path.lessons.map((lesson, index) => <li key={index} className="pl-2">
+      <h2>{lesson.title}</h2>
+      <p className="mt-2 text-lg">{lesson.objective}</p>
+      {geminiAvailable && (active === null || active === index) && <div className="mt-4 grid gap-4">
+        {!question ? <button className="secondary justify-self-start" disabled={busy}
+          onClick={() => request(index)}>{busy ? 'Preparing quiz…' : 'Start quiz'}</button> :
+          <form className="grid gap-4" onSubmit={event => {
+            event.preventDefault()
+            if (!busy && !result && answer.trim()) request(index)
+          }}>
+            <p className="text-xl font-semibold" id="prompt">{question.prompt}</p>
+            {result ? <>
+              <div>
+                <h3 className="font-bold" tabIndex={-1} ref={node => node?.focus()}>Verified answer</h3>
+                <p className="mt-1 whitespace-pre-line">{result.answer}</p>
+              </div>
+              <ul aria-label="Sources" className="space-y-1">
+                {result.sources.map(({ title, uri }) => <li key={uri}>
+                  <a className="text-(--violet) underline" href={uri} target="_blank" rel="noopener noreferrer">{title}</a>
+                </li>)}
+              </ul>
+              <meta name="referrer" content="no-referrer" />
+              <div className="min-w-0 [contain:content]" ref={node => {
+                if (!node) return
+                const root = node.shadowRoot ?? node.attachShadow({ mode: 'open' })
+                root.replaceChildren(result.markup.cloneNode(true))
+              }} />
+              <button type="button" className="primary justify-self-start"
+                onClick={() => advance(result.next)}>{result.next ? 'Next question' : 'Finish quiz'}</button>
+            </> : <>
+              <input className="border border-[#ccc6d8] bg-white" aria-labelledby="prompt" autoFocus
+                placeholder="Your answer" value={answer} maxLength={500} required disabled={busy}
+                onChange={event => setAnswer(event.target.value)} />
+              <button className="primary justify-self-start" disabled={busy || !answer.trim()}>
+                {busy ? 'Checking sources…' : 'Submit answer'}
+              </button>
+            </>}
+          </form>}
+        {error && <p role="alert">{error}</p>}
+        {active === index && !result && !busy && <button className="justify-self-start"
+          onClick={() => advance(null)}>Exit quiz</button>}
+      </div>}
+    </li>)}
+  </ol>
+}
+
 function Home({ email, geminiAvailable, nextReview, paths, path }: HomeProps) {
   return <>
     <header className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-10">
@@ -157,12 +282,7 @@ function Home({ email, geminiAvailable, nextReview, paths, path }: HomeProps) {
       {path ? <article className="mx-auto max-w-xl text-left">
         <a href="/" className="font-semibold text-(--violet) hover:underline">← New topic</a>
         <h1 className="mt-6 text-4xl! sm:text-6xl!">{path.topic}</h1>
-        <ol className="mt-10 list-decimal space-y-8 pl-10 marker:font-bold marker:text-(--violet)">
-          {path.lessons.map((lesson, index) => <li key={index} className="pl-2">
-            <h2>{lesson.title}</h2>
-            <p className="mt-2 text-lg">{lesson.objective}</p>
-          </li>)}
-        </ol>
+        <Lessons key={path.id} path={path} geminiAvailable={geminiAvailable} />
       </article> : <NewPath geminiAvailable={geminiAvailable} />}
       {!path && <section aria-labelledby="review" className="mx-auto mt-12 max-w-xl text-left">
         <h2 id="review">Next review</h2>

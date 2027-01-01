@@ -1,3 +1,5 @@
+mod quiz;
+
 use super::*;
 use axum::{
     body::{Body, to_bytes},
@@ -203,6 +205,23 @@ pub fn valid_path() -> Response {
 }
 
 pub async fn mock_gemini(pool: &PgPool, responses: Vec<Response>) -> (Gemini, Arc<AtomicUsize>) {
+    mock_server(pool, responses, |body| {
+        let config = &body["generationConfig"];
+        let schema = &config["responseJsonSchema"];
+        config["responseMimeType"] == "application/json"
+            && config["maxOutputTokens"] == 512
+            && schema["type"] == "object"
+            && schema["properties"]["lessons"]["type"] == "array"
+            && body["contents"][0]["parts"][0]["text"] == "Gravity"
+    })
+    .await
+}
+
+async fn mock_server(
+    pool: &PgPool,
+    responses: Vec<Response>,
+    accepts: fn(&Value) -> bool,
+) -> (Gemini, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
@@ -213,14 +232,8 @@ pub async fn mock_gemini(pool: &PgPool, responses: Vec<Response>) -> (Gemini, Ar
         post(
             move |headers: HeaderMap, Json(body): Json<Value>| async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                let config = &body["generationConfig"];
-                let schema = &config["responseJsonSchema"];
                 if headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) != Some("fixture")
-                    || config["responseMimeType"] != "application/json"
-                    || config["maxOutputTokens"] != 512
-                    || schema["type"] != "object"
-                    || schema["properties"]["lessons"]["type"] != "array"
-                    || body["contents"][0]["parts"][0]["text"] != "Gravity"
+                    || !accepts(&body)
                 {
                     return StatusCode::BAD_REQUEST.into_response();
                 }

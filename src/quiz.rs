@@ -1,0 +1,151 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
+    routing::post,
+};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    App, Failure, auth,
+    gemini::{Error, quiz::Attribution},
+};
+
+type Pending = Arc<Mutex<HashMap<Uuid, Attribution>>>;
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/quizzes/{path}/{lesson}", post(start))
+        .route("/questions/{id}/answer", post(answer))
+        .layer(Extension(Pending::default()))
+}
+
+async fn start(
+    State(app): State<App>,
+    Extension(pending): Extension<Pending>,
+    Path((path, lesson)): Path<(Uuid, i16)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Failure> {
+    let learner = auth::session(&app.pool, &headers).await?;
+    let objective: String = sqlx::query_scalar(
+        "SELECT objective FROM lessons JOIN learning_paths ON path_id = id
+         WHERE path_id = $1 AND position = $2 AND learner_id = $3",
+    )
+    .bind(path)
+    .bind(lesson)
+    .bind(learner.id)
+    .fetch_optional(&app.pool)
+    .await?
+    .ok_or(Failure(StatusCode::NOT_FOUND, "Lesson not found."))?;
+    let questions = app
+        .gemini
+        .quiz(learner.id, &objective)
+        .await
+        .map_err(|error| match error {
+            Error::Unavailable => Failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Quizzes are currently unavailable.",
+            ),
+            Error::Budget => Failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Today's limit has been reached. Try again after midnight UTC.",
+            ),
+            Error::Quota => Failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Gemini is at its limit. Please try again later.",
+            ),
+            Error::Upstream => Failure(
+                StatusCode::BAD_GATEWAY,
+                "Couldn't verify the quiz. Please try again.",
+            ),
+        })?;
+    let first = questions.first().ok_or(Failure(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "No questions could be verified. Try another lesson.",
+    ))?;
+    let prompt = first.prompt.clone();
+    let quiz = Uuid::new_v4();
+    let mut tx = app.pool.begin().await?;
+    let mut delivery = Vec::new();
+    for (position, question) in (1_i16..).zip(questions) {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO quiz_questions (path_id, lesson_position, quiz_id, position, prompt, answer, citation_indices)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        )
+        .bind(path)
+        .bind(lesson)
+        .bind(quiz)
+        .bind(position)
+        .bind(question.prompt)
+        .bind(question.answer)
+        .bind(question.indices)
+        .fetch_one(&mut *tx)
+        .await?;
+        delivery.push((id, question.attribution));
+    }
+    tx.commit().await?;
+    let ids: Vec<_> = delivery.iter().map(|(id, _)| *id).collect();
+    let first = ids[0];
+    pending.lock().unwrap().extend(delivery);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        let mut pending = pending.lock().unwrap();
+        for id in ids {
+            pending.remove(&id);
+        }
+    });
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"id":first, "prompt":prompt})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Submission {
+    answer: String,
+}
+
+async fn answer(
+    State(app): State<App>,
+    Extension(pending): Extension<Pending>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<Submission>,
+) -> Result<impl IntoResponse, Failure> {
+    let learner = auth::session(&app.pool, &headers).await?;
+    if !(1..=500).contains(&input.answer.trim().chars().count()) {
+        return Err(Failure(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Enter an answer of up to 500 characters.",
+        ));
+    }
+    let (answer, next): (String, Option<serde_json::Value>) = sqlx::query_as(
+        "SELECT q.answer, CASE WHEN n.id IS NOT NULL THEN json_build_object('id', n.id, 'prompt', n.prompt) END
+         FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
+         LEFT JOIN quiz_questions n ON n.quiz_id = q.quiz_id AND n.position = q.position + 1
+         WHERE q.id = $1 AND p.learner_id = $2",
+    )
+    .bind(id)
+    .bind(learner.id)
+    .fetch_optional(&app.pool)
+    .await?
+    .ok_or(Failure(StatusCode::NOT_FOUND, "Question not found."))?;
+    let attribution = pending.lock().unwrap().remove(&id).ok_or(Failure(
+        StatusCode::GONE,
+        "This quiz has expired. Start a new quiz.",
+    ))?;
+    let mut result = json!(attribution);
+    result["answer"] = json!(answer);
+    result["next"] = json!(next);
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
+}

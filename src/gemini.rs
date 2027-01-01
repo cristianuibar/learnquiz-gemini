@@ -1,3 +1,5 @@
+pub mod quiz;
+
 use std::{env, time::Duration};
 
 use anyhow::Context;
@@ -39,6 +41,7 @@ pub struct Lesson {
 pub enum Error {
     Unavailable,
     Budget,
+    Quota,
     Upstream,
 }
 
@@ -116,7 +119,12 @@ impl Gemini {
         self.key.is_some()
     }
 
-    async fn reserve(&self, learner: Uuid) -> Result<(), Error> {
+    async fn record_spend(
+        &self,
+        learner: Uuid,
+        micros: i64,
+        enforce_limits: bool,
+    ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
         for (scope, limit) in [
             ("global".to_owned(), self.global_limit),
@@ -130,8 +138,8 @@ impl Gemini {
                  WHERE gemini_spend.reserved_micros + $2 <= $3",
             )
             .bind(scope)
-            .bind(ATTEMPT_MICROS)
-            .bind(limit)
+            .bind(micros)
+            .bind(if enforce_limits { limit } else { i64::MAX })
             .execute(&mut *tx)
             .await
             .map_err(|_| Error::Unavailable)?;
@@ -143,7 +151,6 @@ impl Gemini {
     }
 
     pub async fn generate(&self, learner: Uuid, topic: &str) -> Result<Vec<Lesson>, Error> {
-        let key = self.key.as_ref().ok_or(Error::Unavailable)?;
         if topic.trim().is_empty() || topic.chars().count() > 200 {
             return Err(Error::Unavailable);
         }
@@ -177,8 +184,14 @@ impl Gemini {
                 }
             }
         });
+        let candidate = self.request(learner, body, ATTEMPT_MICROS).await?;
+        parse_lessons(candidate_text(&candidate)?)
+    }
+
+    async fn request(&self, learner: Uuid, body: Value, micros: i64) -> Result<Value, Error> {
+        let key = self.key.as_ref().ok_or(Error::Unavailable)?;
         for attempt in 0..3 {
-            self.reserve(learner).await?;
+            self.record_spend(learner, micros, true).await?;
             match self
                 .client
                 .post(&self.endpoint)
@@ -188,18 +201,17 @@ impl Gemini {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
-                    let result: Value = response.json().await.map_err(|_| Error::Upstream)?;
-                    let candidate = &result["candidates"][0];
-                    if candidate["finishReason"] != "STOP" {
-                        return Err(Error::Upstream);
-                    }
-                    let parts = candidate["content"]["parts"]
-                        .as_array()
-                        .ok_or(Error::Upstream)?;
-                    let [part] = parts.as_slice() else {
-                        return Err(Error::Upstream);
-                    };
-                    return parse_lessons(part["text"].as_str().ok_or(Error::Upstream)?);
+                    let mut result: Value = response.json().await.map_err(|_| Error::Upstream)?;
+                    return result
+                        .get_mut("candidates")
+                        .and_then(|candidates| candidates.get_mut(0))
+                        .map(Value::take)
+                        .ok_or(Error::Upstream);
+                }
+                Ok(response)
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS && attempt == 2 =>
+                {
+                    return Err(Error::Quota);
                 }
                 Ok(response)
                     if response.status() == StatusCode::TOO_MANY_REQUESTS
@@ -213,6 +225,19 @@ impl Gemini {
         }
         Err(Error::Upstream)
     }
+}
+
+fn candidate_text(candidate: &Value) -> Result<&str, Error> {
+    if candidate["finishReason"] != "STOP" {
+        return Err(Error::Upstream);
+    }
+    let parts = candidate["content"]["parts"]
+        .as_array()
+        .ok_or(Error::Upstream)?;
+    let [part] = parts.as_slice() else {
+        return Err(Error::Upstream);
+    };
+    part["text"].as_str().ok_or(Error::Upstream)
 }
 
 #[cfg(test)]

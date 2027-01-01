@@ -61,7 +61,10 @@ fn router(app: App) -> Router {
         .route("/paths", post(create_path))
         .route(
             "/paths/document",
-            post(create_document_path).layer(Extension(Arc::new(Semaphore::new(3)))),
+            post(create_document_path).layer(Extension(UploadSlots {
+                uploads: Arc::new(Semaphore::new(3)),
+                indexing: Arc::new(Semaphore::new(3)),
+            })),
         )
         .route("/paths/{id}", get(home))
         .merge(file_search::routes())
@@ -189,6 +192,12 @@ async fn create_path(
     Ok((StatusCode::CREATED, Json(json!({"id": id}))))
 }
 
+#[derive(Clone)]
+struct UploadSlots {
+    uploads: Arc<Semaphore>,
+    indexing: Arc<Semaphore>,
+}
+
 #[derive(Deserialize)]
 struct UploadOptions {
     #[serde(default)]
@@ -198,16 +207,22 @@ struct UploadOptions {
 async fn create_document_path(
     State(app): State<App>,
     Query(options): Query<UploadOptions>,
-    Extension(uploads): Extension<Arc<Semaphore>>,
+    Extension(slots): Extension<UploadSlots>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, Failure> {
     let learner = auth::session(&app.pool, &headers).await?;
-    let (source, _permit) = document::read(body, uploads).await?;
+    let (source, permit) = document::read(body, slots.uploads).await?;
     let id = generate_path(&app, learner.id, &source).await?;
-    let indexed = options.index
+    drop(permit);
+    let indexed = if options.index
         && app.gemini.search_available()
-        && file_search::index(&app, learner.id, id, source).await;
+        && let Ok(_slot) = slots.indexing.try_acquire()
+    {
+        file_search::index(&app, learner.id, id, source).await
+    } else {
+        false
+    };
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": id, "indexed": indexed})),

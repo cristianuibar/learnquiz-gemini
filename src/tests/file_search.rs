@@ -279,3 +279,30 @@ async fn full_storage_keeps_upload_ephemeral_and_expiry_retries_even_with_search
     let delete = format!("DELETE /v1beta/fileSearchStores/{path}?force=true");
     assert_eq!(*calls.lock().unwrap(), ["POST /", &delete, &delete]);
 }
+
+#[tokio::test]
+async fn slow_transcription_does_not_block_ephemeral_uploads() {
+    let pending = Arc::new(tokio::sync::Notify::new());
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        responses.push(path_response());
+        let started = pending.clone();
+        let stalled = tokio_stream::once(()).then(move |_| {
+            started.notify_one();
+            std::future::pending::<Result<String, std::io::Error>>()
+        });
+        responses.push(Response::new(Body::from_stream(stalled)));
+    }
+    responses.push(path_response());
+    let (state, _) = server(pool().await, true, responses).await;
+    let app = router(state);
+    let mut uploads = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let app = app.clone();
+        uploads.spawn(async move { create(&app, true, false).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), pending.notified())
+            .await
+            .unwrap();
+    }
+    create(&app, false, false).await;
+}

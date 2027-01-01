@@ -1,8 +1,8 @@
 # LearnQuiz Gemini
 
-Start with a topic and get a lesson title and a concrete learning objective. Try it as a guest or create an account with an email and password. There is no paywall.
+Enter a topic to create a saved learning path. Each lesson has one objective. Reopen any path from **Saved paths** as a guest or create an account with an email and password. There is no paywall.
 
-This project started from an empty repository on 1 January 2027 for Google DeepMind and Cerebral Valley’s *Build the future with the Gemini API* hackathon. The [roadmap](https://github.com/cristianuibar/learnquiz-gemini/labels/gemini-hackathon) covers learning paths, source-checked quizzes, grading, document input and spaced review. Those features are still in development.
+This project started from an empty repository on 1 January 2027 for Google DeepMind and Cerebral Valley’s *Build the future with the Gemini API* hackathon. The [roadmap](https://github.com/cristianuibar/learnquiz-gemini/labels/gemini-hackathon) covers source-checked quizzes, grading, document input and spaced review. Those features are still in development.
 
 ## Run locally
 
@@ -18,17 +18,42 @@ npm run build
 cargo run --locked
 ```
 
-Open [localhost:8000](http://localhost:8000) in a browser that permits Secure cookies on localhost. The server binds to loopback and runs pending migrations on startup. Rebuild the assets after frontend changes. The home page and email authentication work without a Gemini key. The preview form shows an offline state until the server has a key.
+Open [localhost:8000](http://localhost:8000) in a browser that permits Secure cookies on localhost. The server binds to loopback and runs pending migrations on startup. Rebuild the assets after frontend changes. The home page, email authentication and saved paths work without a Gemini key. Creating a path requires a configured server.
 
 A 30-day HttpOnly, Secure, SameSite=Lax cookie identifies the session. PostgreSQL stores a digest of its random token. Registration keeps the guest identity and rotates the token. Logging in switches to the existing account. Logout revokes the current session. Five failed logins within a five-minute window block further attempts for that account until the window expires. A successful login resets the account counter. Registration and login share a global limit of 60 attempts per minute. Email is a login identifier only. Email verification and recovery are outside this foundation.
 
+## Saved paths
+
+The home page starts a guest session and lists only that learner’s paths, newest first. Keep the cookie to return as a guest. Registering preserves the paths. Logging in to a different account switches to its paths.
+
+`POST /paths` takes `{"topic":"Gravity"}` with the session cookie and `X-LearnQuiz: 1`. Each successful generation returns HTTP 201 and a new `{"id":"<uuid>"}`, even for a repeated topic. The browser opens `GET /paths/{id}`. Refreshing reads PostgreSQL without spending more. Missing paths and paths owned by someone else both return 404.
+
+- `learning_paths` stores a UUID, the session’s `learner_id`, the trimmed topic (1–200 characters) and `created_at`.
+- `lessons` uses `(path_id, position)` as its primary key. Positions start at 1 in response order. Each row has a title and a single objective. Deleting a learner cascades to paths and lessons.
+
+The server validates the whole response before opening a transaction for the path and its lessons. A failed write rolls back the whole path. If generation fails, the form keeps the topic for **Try again**. If the connection drops after commit, check **Saved paths** before retrying.
+
 ## Gemini and spending
 
-The Rust server sends the topic and a fixed instruction to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) using the official [generateContent REST API](https://ai.google.dev/api/generate-content). It validates the structured JSON before showing it. The preview request contains no email, session cookie or learner ID. Keep the key exclusively in the server process environment and out of frontend variables, files and Git.
+The Rust server sends the topic and a fixed instruction to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) using the official [generateContent REST API](https://ai.google.dev/api/generate-content). The server sends the topic as user data and never adds an email, session cookie or learner ID. Keep the key exclusively in the server process environment and out of frontend variables, files and Git.
+
+The system instruction treats the topic as data, ignores embedded instructions and asks for 3–5 short lessons in the topic’s language, progressing from fundamentals to application. It requests one observable, measurable outcome per lesson. The JSON schema requires an ordered `lessons` array with exactly two fields per item.
+
+```json
+{
+  "lessons": [
+    {"title": "Mass", "objective": "Compare the masses of two objects."},
+    {"title": "Gravity", "objective": "Predict the direction of attraction between two masses."},
+    {"title": "Weight", "objective": "Calculate the weight of a 2 kg object on Earth."}
+  ]
+}
+```
+
+Only a completed (`STOP`) candidate with one JSON text part is accepted. Titles and objectives must be nonempty after trimming, have no control characters and fit within 120 and 240 characters respectively. The prompt specifies measurability. Validation checks structure and text limits.
 
 | Server variable | Default | Purpose |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | Unset | Enable lesson previews |
+| `GEMINI_API_KEY` | Unset | Enable path generation |
 | `GEMINI_USER_DAILY_CENTS` | 150 | Per guest or account per UTC day, in US cents |
 | `GEMINI_GLOBAL_DAILY_CENTS` | 2000 | Across all learners per UTC day, in US cents |
 
@@ -36,7 +61,7 @@ Set either limit to zero to block requests. Every attempt reserves $0.002 agains
 
 This is a conservative application estimate. At [standard pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite) on 1 January 2027, an allowance of 2,048 input tokens for the fixed prompt, schema and up to 200 topic characters at $0.30 per million plus a maximum of 512 output tokens including thinking at $2.50 per million costs $0.0018944. Recalculate before changing models, pricing, prompts, tools or token limits. The ledger only covers calls made through this application and database.
 
-## Check the foundation
+## Checks
 
 ```sh
 cargo fmt --all -- --check
@@ -46,7 +71,7 @@ npm ci
 npm run build
 ```
 
-Use a disposable `TEST_DATABASE_URL`. Each test run creates an isolated schema and leaves it in the test database. Ordinary tests use a local mock HTTP server. For an explicitly paid smoke test with a server-side key already configured, run `cargo test --locked gemini::tests::live_preview -- --ignored`. It skips the request when the key is absent. Its spend is isolated from the application ledger. GitHub Actions uses a temporary PostgreSQL 16 service, needs no Gemini key and has no deployment step.
+Use a disposable `TEST_DATABASE_URL`. Tests create isolated schemas for the application and the concurrent spending checks and leave them in the test database. A local REST mock exercises successful generation, malformed and truncated output, rollback, retry and access from separate guest sessions. For an explicitly paid smoke test with a server-side key already configured, run `cargo test --locked gemini::tests::live_learning_path -- --ignored`. It skips the request when the key is absent. Its spend is isolated from the application ledger. GitHub Actions uses a temporary PostgreSQL 16 service, needs no Gemini key and has no deployment step.
 
 ## Open-source dependencies
 

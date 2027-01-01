@@ -79,9 +79,9 @@ async fn issue(db: &mut PgConnection, id: Uuid) -> Result<HeaderValue, Failure> 
 pub async fn visit(
     pool: &PgPool,
     headers: &HeaderMap,
-) -> Result<(Option<String>, Option<HeaderValue>), Failure> {
+) -> Result<(Uuid, Option<String>, Option<HeaderValue>), Failure> {
     if let Some(current) = lookup(pool, headers).await? {
-        return Ok((current.email, None));
+        return Ok((current.id, current.email, None));
     }
     let mut tx = pool.begin().await?;
     let id = sqlx::query_scalar("INSERT INTO learners DEFAULT VALUES RETURNING id")
@@ -89,7 +89,7 @@ pub async fn visit(
         .await?;
     let cookie = issue(&mut tx, id).await?;
     tx.commit().await?;
-    Ok((None, Some(cookie)))
+    Ok((id, None, Some(cookie)))
 }
 
 #[derive(Deserialize)]

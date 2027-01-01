@@ -6,13 +6,28 @@ use axum::{
 use laravel::inertia::AssertablePage;
 use serde_json::Value;
 use sqlx::postgres::PgConnectOptions;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
-use uuid::Uuid;
 
 pub async fn pool() -> PgPool {
     static DATABASE: OnceCell<PgConnectOptions> = OnceCell::const_new();
-    let options = DATABASE
+    connect(&DATABASE).await
+}
+
+pub async fn budget_pool() -> PgPool {
+    static BUDGET: OnceCell<PgConnectOptions> = OnceCell::const_new();
+    connect(&BUDGET).await
+}
+
+async fn connect(database: &OnceCell<PgConnectOptions>) -> PgPool {
+    let options = database
         .get_or_init(|| async {
             let options: PgConnectOptions = std::env::var("TEST_DATABASE_URL")
                 .expect("Set TEST_DATABASE_URL to a disposable database")
@@ -34,7 +49,7 @@ pub async fn pool() -> PgPool {
 }
 
 async fn send(app: &Router, path: &str, cookie: &str, data: Value) -> Response {
-    let request = if path == "/" {
+    let request = if path == "/" || path.starts_with("/paths/") {
         Request::get(path)
     } else {
         Request::post(path)
@@ -96,7 +111,7 @@ async fn guest_registration_rotates_session_and_login_restores_account() {
         .unwrap();
     assert_eq!(id, learner);
     assert_eq!(
-        send(&app, "/preview", &guest, json!({"topic":"Stars"}))
+        send(&app, "/paths", &guest, json!({"topic":"Stars"}))
             .await
             .status(),
         StatusCode::UNAUTHORIZED
@@ -166,4 +181,149 @@ async fn login_throttle_survives_a_new_guest_session() {
         send(&app, "/login", &fresh, account).await.status(),
         StatusCode::NO_CONTENT
     );
+}
+
+fn lessons() -> Value {
+    json!([
+        {"title":"Mass","objective":"Compare the masses of two objects."},
+        {"title":"Gravity","objective":"Predict the direction of attraction between two masses."},
+        {"title":"Weight","objective":"Calculate the weight of a 2 kg object on Earth."}
+    ])
+}
+
+fn candidate(reason: &str, text: String) -> Response {
+    Json(json!({"candidates":[{"finishReason":reason,"content":{
+        "role":"model","parts":[{"text":text}]
+    }}]}))
+    .into_response()
+}
+
+pub fn valid_path() -> Response {
+    candidate("STOP", json!({"lessons": lessons()}).to_string())
+}
+
+pub async fn mock_gemini(pool: &PgPool, responses: Vec<Response>) -> (Gemini, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let mock = Router::new().route(
+        "/",
+        post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let config = &body["generationConfig"];
+                let schema = &config["responseJsonSchema"];
+                if headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) != Some("fixture")
+                    || config["responseMimeType"] != "application/json"
+                    || config["maxOutputTokens"] != 512
+                    || schema["type"] != "object"
+                    || schema["properties"]["lessons"]["type"] != "array"
+                    || body["contents"][0]["parts"][0]["text"] != "Gravity"
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                responses.lock().unwrap().pop_front().unwrap()
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    (Gemini::mock(pool.clone(), endpoint), calls)
+}
+
+#[tokio::test]
+async fn guest_reopens_each_generation_in_order_and_other_guests_cannot() {
+    let pool = pool().await;
+    let (gemini, _) = mock_gemini(&pool, vec![valid_path(), valid_path()]).await;
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+    });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let response = send(&app, "/paths", &guest, json!({"topic":" Gravity "})).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let data: Value = serde_json::from_slice(&body).unwrap();
+        ids.push(data["id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let offline = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool, None).unwrap(),
+    });
+    page(send(&offline, "/", &guest, Value::Null).await)
+        .await
+        .equals(
+            "paths",
+            json!([{"id":ids[1],"topic":"Gravity"},{"id":ids[0],"topic":"Gravity"}]),
+        );
+    let home = send(&offline, "/", "", Value::Null).await;
+    let other = cookie(&home);
+    page(home).await.has_count("paths", 0);
+    for id in ids {
+        let url = format!("/paths/{id}");
+        page(send(&offline, &url, &guest, Value::Null).await)
+            .await
+            .equals(
+                "path",
+                json!({"id":id,"topic":"Gravity","lessons":lessons()}),
+            );
+        assert_eq!(
+            send(&offline, &url, &other, Value::Null).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_generations_leave_no_partial_path_and_allow_retry() {
+    let pool = pool().await;
+    let mut malformed = lessons();
+    malformed[2]["objective"] = json!("  ");
+    let mut interrupted = lessons();
+    interrupted[1]["title"] = json!("Fail this insert");
+    sqlx::query(
+        "ALTER TABLE lessons ADD CONSTRAINT reject_fixture CHECK (title <> 'Fail this insert')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let valid = json!({"lessons":lessons()}).to_string();
+    let (gemini, _) = mock_gemini(
+        &pool,
+        vec![
+            candidate("STOP", "{".into()),
+            candidate("STOP", json!({"lessons":malformed}).to_string()),
+            candidate("MAX_TOKENS", valid.clone()),
+            candidate("STOP", json!({"lessons":interrupted}).to_string()),
+            candidate("STOP", valid),
+        ],
+    )
+    .await;
+    let app = router(App { pool, gemini });
+    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    for expected in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let response = send(&app, "/paths", &guest, json!({"topic":"Gravity"})).await;
+        assert_eq!(response.status(), expected);
+        page(send(&app, "/", &guest, Value::Null).await)
+            .await
+            .has_count("paths", 0);
+    }
+    assert_eq!(
+        send(&app, "/paths", &guest, json!({"topic":"Gravity"}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    page(send(&app, "/", &guest, Value::Null).await)
+        .await
+        .has_count("paths", 1);
 }

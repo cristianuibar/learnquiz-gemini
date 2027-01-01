@@ -1,3 +1,4 @@
+mod file_search;
 mod quiz;
 
 use super::*;

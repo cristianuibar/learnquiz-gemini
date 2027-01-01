@@ -1,5 +1,6 @@
 mod auth;
 mod document;
+mod file_search;
 mod gemini;
 mod quiz;
 #[cfg(test)]
@@ -7,7 +8,7 @@ mod tests;
 
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -40,7 +41,11 @@ async fn serve() -> anyhow::Result<()> {
     let gemini = Gemini::from_env(pool.clone())?;
     sqlx::migrate!().run(&pool).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8000").await?;
-    axum::serve(listener, router(App { pool, gemini })).await?;
+    let app = App { pool, gemini };
+    if app.gemini.available() {
+        tokio::spawn(file_search::cleanup(app.clone()));
+    }
+    axum::serve(listener, router(app)).await?;
     Ok(())
 }
 
@@ -56,9 +61,13 @@ fn router(app: App) -> Router {
         .route("/paths", post(create_path))
         .route(
             "/paths/document",
-            post(create_document_path).layer(Extension(Arc::new(Semaphore::new(3)))),
+            post(create_document_path).layer(Extension(UploadSlots {
+                uploads: Arc::new(Semaphore::new(3)),
+                indexing: Arc::new(Semaphore::new(3)),
+            })),
         )
         .route("/paths/{id}", get(home))
+        .merge(file_search::routes())
         .merge(quiz::routes())
         .layer(DefaultBodyLimit::max(4096))
         .layer(inertia::axum::InertiaLayer::new(config))
@@ -104,11 +113,20 @@ async fn home(
     .bind(learner)
     .fetch_all(&app.pool)
     .await?;
+    let mut indexed = false;
     let path = if let Some(Path(id)) = requested {
         let saved = paths
             .iter()
             .find(|p| p.id == id)
             .ok_or(Failure(StatusCode::NOT_FOUND, "Path not found."))?;
+        if saved.from_document {
+            indexed = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM file_indexes WHERE path_id = $1 AND ready AND expires_at > now())",
+            )
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await?;
+        }
         let lessons = sqlx::query_as::<_, gemini::Lesson>(
             "SELECT title, objective FROM lessons WHERE path_id = $1 ORDER BY position",
         )
@@ -137,7 +155,9 @@ async fn home(
             "paths": paths,
             "path": path,
             "nextReview": next_review,
-            "geminiAvailable": app.gemini.available()
+            "geminiAvailable": app.gemini.available(),
+            "fileSearchAvailable": app.gemini.search_available(),
+            "fileIndexed": indexed
         }),
     );
     let mut response = laravel::http::IntoResponse::into_response(page).into_http();
@@ -168,25 +188,48 @@ async fn create_path(
             "Enter a topic of up to 200 characters.",
         ));
     }
-    generate_path(app, learner.id, Source::Topic(topic.to_owned())).await
+    let id = generate_path(&app, learner.id, &Source::Topic(topic.to_owned())).await?;
+    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
+}
+
+#[derive(Clone)]
+struct UploadSlots {
+    uploads: Arc<Semaphore>,
+    indexing: Arc<Semaphore>,
+}
+
+#[derive(Deserialize)]
+struct UploadOptions {
+    #[serde(default)]
+    index: bool,
 }
 
 async fn create_document_path(
     State(app): State<App>,
-    Extension(uploads): Extension<Arc<Semaphore>>,
+    Query(options): Query<UploadOptions>,
+    Extension(slots): Extension<UploadSlots>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, Failure> {
     let learner = auth::session(&app.pool, &headers).await?;
-    let (source, _permit) = document::read(body, uploads).await?;
-    generate_path(app, learner.id, source).await
+    let (source, permit) = document::read(body, slots.uploads).await?;
+    let id = generate_path(&app, learner.id, &source).await?;
+    drop(permit);
+    let indexed = if options.index
+        && app.gemini.search_available()
+        && let Ok(_slot) = slots.indexing.try_acquire()
+    {
+        file_search::index(&app, learner.id, id, source).await
+    } else {
+        false
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": id, "indexed": indexed})),
+    ))
 }
 
-async fn generate_path(
-    app: App,
-    learner: Uuid,
-    source: Source,
-) -> Result<impl IntoResponse, Failure> {
+async fn generate_path(app: &App, learner: Uuid, source: &Source) -> Result<Uuid, Failure> {
     let from_document = matches!(source, Source::Document { .. });
     let path = app
         .gemini
@@ -236,5 +279,5 @@ async fn generate_path(
         .await?;
     }
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(json!({"id": id}))))
+    Ok(id)
 }

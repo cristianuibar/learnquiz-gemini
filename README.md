@@ -85,6 +85,20 @@ On submission, the server sends the **PDF or still image**, including embedded m
 
 LearnQuiz discards the original after processing, including on failure. It never writes uploads to disk, public storage or logs. The generated topic, titles and objectives can reflect file content and are saved privately. A flag on the path prevents Search-backed quizzes from using file-derived lessons. The browser keeps the selection for retry after an error until you remove it or leave the page.
 
+## Optional File Search
+
+Leave `GEMINI_FILE_SEARCH` unset. This integration has only been checked with a local mock. Verify the [File Search API](https://ai.google.dev/gemini-api/docs/file-search), citations, pricing and remote deletion in an approved test project before enabling it. Setting the server variable to exactly `true` with a server key shows an unchecked consent box for each selected PDF or photo. Without both settings and explicit consent the upload stays ephemeral.
+
+Consent adds `?index=true` to `POST /paths/document`. The ordinary private path is saved first. The server sends the same validated file inline again to Gemini 3.5 Flash-Lite for a verbatim transcript. Only a completed, nonempty transcript up to 16 KiB goes to a new [File Search store](https://ai.google.dev/api/file-search/file-search-stores) using Gemini Embedding 2. This gives photos a text passage to cite even when direct image retrieval would only provide a media ID. Transcription can misread or omit text. Check the original before relying on an answer. Upload only material you have permission to share and retain with Google.
+
+The response includes `indexed` alongside `id`. Indexing has three slots separate from the upload slots. Busy, failed, over-budget or timed-out indexing returns the saved path with `indexed: false`. There is no background re-upload. Open an indexed path, select a lesson and ask a question of up to 500 characters. `POST /files/{id}/ask` takes `{"position":1,"question":"What does mass measure?"}`. The server looks up the lesson objective and single-file store through the session owner's path. It sends the objective and question to Gemini with File Search only. The answer must have a matching grounding segment covering the whole answer and a cited text chunk from that store. Missing support returns 422. LearnQuiz saves neither transcripts nor questions and answers in PostgreSQL.
+
+**Retention.** Each learner has up to three indexed files. The database allows 100 across all learners, including pending uploads and cleanup. The cap bounds source text to 1,600 KiB plus Google's index overhead. **Remove indexed transcript** calls `POST /files/{id}/remove`. Both file routes require the session cookie and `X-LearnQuiz: 1`. Removal disables new queries and force-deletes the dedicated remote store and its document. Saved lessons remain. Losing a guest cookie also loses access to removal.
+
+Search access expires after seven days. Google has no automatic index expiry. With a key, the server checks on startup and every minute for expired stores, deleted paths and abandoned imports (after two minutes). Failed deletions keep their slot for retry. Outages and key removal can delay remote deletion. Turning the flag off disables new indexing and querying while retaining removal and cleanup. Keep the database and the same Google project available until cleanup finishes. Google's [terms](https://ai.google.dev/gemini-api/terms) also apply to processing and retention.
+
+**Cost.** In addition to the ordinary upload, both UTC spend limits reserve $0.016 per transcription attempt (16,384 input and 4,096 output tokens), $0.004 before creating the store and indexing once (up to 16,384 text tokens at [$0.20 per million](https://ai.google.dev/gemini-api/docs/pricing#gemini-embedding-2)), and $0.008 per answer attempt (20,480 input including retrieval and 512 output tokens). Chunks have at most 120 whitespace-delimited words without overlap and queries request one chunk. Storage and query embeddings are free. Generation retries reserve again and failures keep reservations. These are conservative estimates, subject to provider tokenization, tool usage and price changes. Deletion works even with both spend limits at zero.
+
 ## Gemini and spending
 
 For a typed path, the Rust server sends the topic and a fixed instruction to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite) using the official [generateContent REST API](https://ai.google.dev/api/generate-content). The server sends the topic as user data and never adds an email, session cookie or learner ID. Keep the key exclusively in the server process environment and out of frontend variables, files and Git.
@@ -107,6 +121,7 @@ Only a completed (`STOP`) candidate with one JSON text part is accepted. Titles 
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Unset | Enable path and quiz generation and grading |
 | `GEMINI_TTS_ENABLED` | `false` | Enable read aloud only with `true` and a configured key |
+| `GEMINI_FILE_SEARCH` | Unset | Allow per-file opt-in to File Search with `true` |
 | `GEMINI_USER_DAILY_CENTS` | 150 | Per guest or account per UTC day, in US cents |
 | `GEMINI_GLOBAL_DAILY_CENTS` | 2000 | Across all learners per UTC day, in US cents |
 

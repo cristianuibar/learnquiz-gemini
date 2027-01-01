@@ -4,7 +4,7 @@
   --violet: #6442cc;
   background: #fcfaf5;
   color: #292140;
-  font-family: system-ui, sans-serif;
+  font-family: Arial, sans-serif;
 }
 
 h1, h2 {
@@ -14,7 +14,8 @@ h1, h2 {
 }
 
 h1 {
-  font-size: clamp(2.4rem, 9.5vw, 5rem);
+  font-size: clamp(2.5rem, 7vw, 3.75rem);
+  line-height: 1.06;
 }
 
 h2 {
@@ -66,7 +67,7 @@ button:disabled {
   padding: .5rem;
 }
 
-input {
+input:not([type="file"]) {
   width: 100%;
   min-width: 0;
   padding: .875rem;
@@ -100,4 +101,142 @@ dialog input {
 
 [role="alert"] {
   color: #a71c40;
+}
+
+button, .back {
+  min-height: 44px;
+}
+
+.banner {
+  padding: .5rem 1rem;
+  background: #ede8fc;
+  text-align: center;
+  font-size: .875rem;
+  font-weight: 600;
+  color: #5235a7;
+}
+
+.welcome {
+  padding-top: 5vh;
+  text-align: center;
+}
+
+.welcome h1 {
+  font-size: clamp(2.75rem, 9.5vw, 5rem);
+}
+
+.welcome .primary {
+  padding-inline: 1.6rem;
+  font-size: 1rem;
+}
+
+.primary span {
+  padding-left: .5rem;
+}
+
+.new-path {
+  margin-top: 2rem;
+  padding-top: 2rem;
+  border-top: 1px solid #ded9e8;
+}
+
+.eyebrow {
+  color: #5836b5;
+  font-weight: 700;
+  letter-spacing: .1em;
+  font-size: .8125rem;
+  text-transform: uppercase;
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  color: var(--violet);
+  font-weight: 600;
+}
+
+.back:hover {
+  text-decoration: underline;
+}
+
+.lessons li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 1rem;
+  align-items: center;
+  padding-block: 1.5rem;
+  border-top: 1px solid #ded9e8;
+}
+
+.number {
+  align-self: start;
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  font-weight: 700;
+  background: #e9e2ff;
+  color: #5430b1;
+}
+
+.lessons h2 {
+  font-size: 1.75rem;
+  line-height: 1.15;
+}
+
+.lessons p:not([role]) {
+  color: #57516a;
+}
+
+.question, .review h1 {
+  margin-top: .75rem;
+  font-size: clamp(2rem, 6vw, 2.75rem);
+  line-height: 1.13;
+  letter-spacing: -.035em;
+}
+
+.feedback, .review {
+  border-radius: 1.25rem;
+  padding: clamp(1.125rem, 4vw, 1.75rem);
+  background: #fff0d3;
+}
+
+.feedback h2 {
+  font: 700 1.25rem/1.3 Arial, sans-serif;
+  letter-spacing: -.02em;
+}
+
+.feedback.correct {
+  background: #dcf3e7;
+}
+
+.review {
+  background: #eee9ff;
+}
+
+.review h1 {
+  margin: 0;
+}
+
+@media (width < 40rem) {
+  header .secondary {
+    padding: .6rem .75rem;
+  }
+
+  header button {
+    font-size: .875rem;
+  }
+
+  .lessons li {
+    grid-template-columns: auto 1fr;
+    column-gap: .75rem;
+    padding-block: 1rem;
+  }
+
+  .lessons button {
+    grid-column: 2;
+    justify-self: start;
+    padding-block: .6rem;
+  }
 }

@@ -13,7 +13,14 @@ use sqlx::{PgConnection, PgPool};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-const COOKIE: &str = "__Host-learnquiz";
+fn cookie_name() -> &'static str {
+    if crate::demo::enabled() {
+        "__Host-learnquiz-demo"
+    } else {
+        "__Host-learnquiz"
+    }
+}
+
 const EXPIRED: Failure = Failure(
     StatusCode::UNAUTHORIZED,
     "Refresh the page to start a new session.",
@@ -37,7 +44,7 @@ async fn lookup(pool: &PgPool, headers: &HeaderMap) -> Result<Option<Session>, F
         .filter_map(|value| value.to_str().ok())
         .flat_map(Cookie::split_parse)
         .flatten()
-        .find(|cookie| cookie.name() == COOKIE)
+        .find(|cookie| cookie.name() == cookie_name())
         .and_then(|cookie| Uuid::parse_str(cookie.value()).ok())
     else {
         return Ok(None);
@@ -61,9 +68,12 @@ pub async fn session(pool: &PgPool, headers: &HeaderMap) -> Result<Session, Fail
 }
 
 fn cookie(token: &str, seconds: u32) -> HeaderValue {
-    format!("{COOKIE}={token}; Path=/; Max-Age={seconds}; HttpOnly; Secure; SameSite=Lax")
-        .parse()
-        .unwrap()
+    format!(
+        "{}={token}; Path=/; Max-Age={seconds}; HttpOnly; Secure; SameSite=Lax",
+        cookie_name()
+    )
+    .parse()
+    .unwrap()
 }
 
 async fn issue(db: &mut PgConnection, id: Uuid) -> Result<HeaderValue, Failure> {

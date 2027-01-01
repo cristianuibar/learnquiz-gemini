@@ -9,11 +9,11 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::{
@@ -32,6 +32,7 @@ const EXPIRED: Failure = Failure(StatusCode::GONE, "This quiz has expired. Start
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/quizzes/{path}/{lesson}", post(start))
+        .route("/questions/{id}", get(resume))
         .route("/questions/{id}/answer", post(answer))
         .route("/questions/{id}/speech", post(speech))
         .layer(Extension(Pending::default()))
@@ -94,7 +95,7 @@ async fn start(
         .bind(lesson)
         .bind(quiz)
         .bind(position)
-        .bind(question.prompt)
+        .bind(&question.prompt)
         .bind(question.answer)
         .bind(question.indices)
         .fetch_one(&mut *tx)
@@ -132,6 +133,8 @@ struct Submission {
 
 #[derive(sqlx::FromRow)]
 struct StoredQuestion {
+    path_id: Uuid,
+    lesson_position: i16,
     prompt: String,
     answer: String,
     citation_indices: Vec<i32>,
@@ -139,6 +142,75 @@ struct StoredQuestion {
     submitted_answer: Option<String>,
     result: Option<Value>,
     speech_window_open: bool,
+}
+
+impl StoredQuestion {
+    fn correction(&self, app: &App, id: Uuid, mut result: Value) -> Value {
+        result["answer"] = json!(self.answer);
+        result["next"] = json!(self.next);
+        if app.gemini.speech_available() && self.speech_window_open {
+            result["speechUrl"] = json!(format!("/questions/{id}/speech"));
+        }
+        result
+    }
+}
+
+async fn lock_grading(pending: &Pending, id: Uuid) -> Option<OwnedMutexGuard<()>> {
+    let grading = pending.lock().unwrap().get(&id).map(|d| d.grading.clone());
+    match grading {
+        Some(lock) => Some(lock.lock_owned().await),
+        None => None,
+    }
+}
+
+async fn stored_question(
+    app: &App,
+    pending: &Pending,
+    id: Uuid,
+    learner: Uuid,
+) -> Result<StoredQuestion, Failure> {
+    let question = sqlx::query_as::<_, StoredQuestion>(
+        "SELECT q.path_id, q.lesson_position, q.prompt, q.answer, q.citation_indices, a.submitted_answer,
+                q.verified_at > now() - interval '30 minutes' AS speech_window_open,
+                CASE WHEN a.id IS NOT NULL THEN json_build_object('grade', a.grade, 'feedback', a.feedback) END AS result,
+                CASE WHEN n.id IS NOT NULL THEN json_build_object('id', n.id, 'prompt', n.prompt) END AS next
+         FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
+         LEFT JOIN quiz_questions n ON n.quiz_id = q.quiz_id AND n.position = q.position + 1
+         LEFT JOIN review_attempts a ON a.id = q.id AND a.learner_id = p.learner_id
+         WHERE q.id = $1 AND p.learner_id = $2",
+    )
+    .bind(id)
+    .bind(learner)
+    .fetch_optional(&app.pool)
+    .await?
+    .ok_or(Failure(StatusCode::NOT_FOUND, "Question not found."))?;
+    if question.result.is_none() && !pending.lock().unwrap().contains_key(&id) {
+        return Err(EXPIRED);
+    }
+    Ok(question)
+}
+
+async fn resume(
+    State(app): State<App>,
+    Extension(pending): Extension<Pending>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Failure> {
+    let learner = auth::session(&app.pool, &headers).await?;
+    let _guard = lock_grading(&pending, id).await;
+    let mut question = stored_question(&app, &pending, id, learner.id).await?;
+    let result = question
+        .result
+        .take()
+        .map(|r| question.correction(&app, id, r));
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({
+            "pathId":question.path_id, "lesson":question.lesson_position,
+            "id":id, "prompt":question.prompt,
+            "submission":question.submitted_answer, "result":result
+        })),
+    ))
 }
 
 async fn answer(
@@ -156,27 +228,9 @@ async fn answer(
             "Enter an answer of up to 500 characters.",
         ));
     }
-    let grading = pending.lock().unwrap().get(&id).map(|d| d.grading.clone());
-    let _guard = match grading {
-        Some(lock) => Some(lock.lock_owned().await),
-        None => None,
-    };
-    let question = sqlx::query_as::<_, StoredQuestion>(
-        "SELECT q.prompt, q.answer, q.citation_indices, a.submitted_answer,
-                q.verified_at > now() - interval '30 minutes' AS speech_window_open,
-                CASE WHEN a.id IS NOT NULL THEN json_build_object('grade', a.grade, 'feedback', a.feedback) END AS result,
-                CASE WHEN n.id IS NOT NULL THEN json_build_object('id', n.id, 'prompt', n.prompt) END AS next
-         FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
-         LEFT JOIN quiz_questions n ON n.quiz_id = q.quiz_id AND n.position = q.position + 1
-         LEFT JOIN review_attempts a ON a.id = q.id AND a.learner_id = p.learner_id
-         WHERE q.id = $1 AND p.learner_id = $2",
-    )
-    .bind(id)
-    .bind(learner.id)
-    .fetch_optional(&app.pool)
-    .await?
-    .ok_or(Failure(StatusCode::NOT_FOUND, "Question not found."))?;
-    let mut result = if let Some(result) = question.result {
+    let _guard = lock_grading(&pending, id).await;
+    let mut question = stored_question(&app, &pending, id, learner.id).await?;
+    let result = if let Some(result) = question.result.take() {
         if question.submitted_answer.as_deref() != Some(submission) {
             return Err(Failure(
                 StatusCode::CONFLICT,
@@ -185,9 +239,6 @@ async fn answer(
         }
         result
     } else {
-        if !pending.lock().unwrap().contains_key(&id) {
-            return Err(EXPIRED);
-        }
         let grade = app
             .gemini
             .grade(
@@ -213,7 +264,7 @@ async fn answer(
              SELECT id, $3, id, $4, $5, $6 FROM question",
         )
         .bind(id)
-        .bind(question.prompt)
+        .bind(&question.prompt)
         .bind(learner.id)
         .bind(&grade.grade)
         .bind(submission)
@@ -225,11 +276,7 @@ async fn answer(
         result["feedback"] = json!(grade.feedback);
         result
     };
-    result["answer"] = json!(question.answer);
-    result["next"] = json!(question.next);
-    if app.gemini.speech_available() && question.speech_window_open {
-        result["speechUrl"] = json!(format!("/questions/{id}/speech"));
-    }
+    let result = question.correction(&app, id, result);
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
 }
 

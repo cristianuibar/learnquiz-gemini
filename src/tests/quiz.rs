@@ -112,11 +112,6 @@ async fn seeded_with_speech(
     (app, pool, guest, path, calls)
 }
 
-async fn read(response: Response, status: StatusCode) -> Value {
-    assert_eq!(response.status(), status);
-    serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap()).unwrap()
-}
-
 #[tokio::test]
 async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner() {
     let (app, pool, guest, path, calls) = seeded(vec![
@@ -153,6 +148,33 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
         assert!(!props.contains(hidden));
     }
     let id: Uuid = serde_json::from_value(first["id"].clone()).unwrap();
+    let resume = |app: &Router, cookie: &str| {
+        app.clone().oneshot(
+            Request::get(format!("/questions/{id}"))
+                .header(header::COOKIE, cookie)
+                .header("x-learnquiz", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let restarted = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool.clone(), None).unwrap(),
+    });
+    assert_eq!(
+        resume(&restarted, &guest).await.unwrap().status(),
+        StatusCode::GONE
+    );
+    let active = resume(&app, &guest).await.unwrap();
+    assert_eq!(active.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        read(active, StatusCode::OK).await,
+        json!({"pathId":path,"lesson":1,"id":id,"prompt":FIRST,"submission":null,"result":null})
+    );
+    assert_eq!(
+        resume(&app, &other).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     let url = format!("/questions/{id}/answer");
     let input = json!({"answer":APPROXIMATE});
     assert_eq!(
@@ -193,6 +215,14 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
         })
     );
     assert_eq!(read(submit().await, StatusCode::OK).await, retry);
+    assert_eq!(
+        read(resume(&restarted, &guest).await.unwrap(), StatusCode::OK).await,
+        json!({"pathId":path,"lesson":1,"id":id,"prompt":FIRST,"submission":APPROXIMATE,"result":retry})
+    );
+    assert_eq!(
+        resume(&app, &other).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         send(&app, &url, &other, input.clone()).await.status(),
         StatusCode::NOT_FOUND

@@ -83,6 +83,11 @@ fn cookie(response: &Response) -> String {
         .to_string()
 }
 
+async fn read(response: Response, status: StatusCode) -> Value {
+    assert_eq!(response.status(), status);
+    serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap()).unwrap()
+}
+
 async fn page(response: Response) -> AssertablePage {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), 32_768).await.unwrap();
@@ -246,7 +251,7 @@ async fn mock_server(
         ),
     );
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    (Gemini::mock(pool.clone(), endpoint), calls)
+    (Gemini::mock(pool.clone(), endpoint).unwrap(), calls)
 }
 
 async fn assert_private_path(
@@ -686,7 +691,8 @@ async fn slow_gemini_requests_keep_their_upload_slots() {
     let gemini = Gemini::mock(
         pool.clone(),
         format!("http://{}/", listener.local_addr().unwrap()),
-    );
+    )
+    .unwrap();
     let app = router(App { pool, gemini });
     let guest = cookie(&send(&app, "/", "", Value::Null).await);
     let mut requests = tokio::task::JoinSet::new();
@@ -702,4 +708,76 @@ async fn slow_gemini_requests_keep_their_upload_slots() {
     }
     let next = app.oneshot(upload(&guest, vec![])).await.unwrap();
     assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn demo_reset_is_private_and_registration_keeps_the_correction_and_schedule() {
+    let pool = pool().await;
+    let live = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool.clone(), None).unwrap(),
+    });
+    let app = demo::router(pool).await.unwrap();
+    let mut guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let mut prompts = Vec::new();
+    for run in 0..2 {
+        let path = read(
+            send(&app, "/paths", &guest, json!({"topic":"The water cycle"})).await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let start = format!("/quizzes/{}/1", path["id"].as_str().unwrap());
+        let question = read(
+            send(&app, &start, &guest, json!({})).await,
+            StatusCode::CREATED,
+        )
+        .await;
+        prompts.push(question["prompt"].clone());
+        let answer = format!("/questions/{}/answer", question["id"].as_str().unwrap());
+        let submit = |cookie| send(&app, &answer, cookie, json!({"answer":"rain"}));
+        assert_eq!(submit(&guest).await.status(), StatusCode::OK);
+        let reset = "/demo/reset";
+        assert_eq!(
+            send(&live, reset, &guest, json!({})).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        if run == 0 {
+            assert_eq!(
+                send(&app, reset, &guest, json!({})).await.status(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(submit(&guest).await.status(), StatusCode::UNAUTHORIZED);
+            let fresh = send(&app, "/", &guest, Value::Null).await;
+            guest = cookie(&fresh);
+            page(fresh)
+                .await
+                .has_count("paths", 0)
+                .equals("nextReview", Value::Null);
+        } else {
+            let register = send(
+                &app,
+                "/register",
+                &guest,
+                json!({"email":"rehearsal@example.org","password":"testing-only"}),
+            )
+            .await;
+            let account = cookie(&register);
+            assert_eq!(
+                send(&app, reset, &account, json!({})).await.status(),
+                StatusCode::FORBIDDEN
+            );
+            let other = cookie(&send(&app, "/", "", Value::Null).await);
+            assert_eq!(
+                send(&app, reset, &other, json!({})).await.status(),
+                StatusCode::NO_CONTENT
+            );
+            let home = page(send(&app, "/", &account, Value::Null).await).await;
+            assert!(home.page().props["reviewAt"].is_number());
+            home.has_count("paths", 1).equals("nextReview", question);
+            let result = read(submit(&account).await, StatusCode::OK).await;
+            assert_eq!(result["grade"], "incorrect");
+            assert_eq!(result["answer"], "evaporation");
+        }
+    }
+    assert_eq!(prompts[0], prompts[1]);
 }

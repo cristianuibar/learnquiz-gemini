@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type SubmitEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import './app.css'
 import book from './book.svg'
+import water from './water.svg'
 
 type SavedPath = { id: string, topic: string }
 type HomeProps = {
@@ -10,18 +11,22 @@ type HomeProps = {
   geminiAvailable: boolean
   fileSearchAvailable: boolean
   fileIndexed: boolean
+  demo: boolean
+  reviewAt: number | null
   nextReview: { id: string, prompt: string } | null
   paths: SavedPath[]
   path: SavedPath & { fromDocument: boolean, lessons: { title: string, objective: string }[] } | null
 }
 
-async function post(path: string, data: Record<string, string | number> | File, signal?: AbortSignal) {
+async function apiRequest(path: string, data?: Record<string, string | number> | File, signal?: AbortSignal) {
   const response = await fetch(path, {
     signal,
-    method: 'POST',
+    method: data ? 'POST' : 'GET',
     mode: 'same-origin',
     headers: { 'Content-Type': data instanceof File ? 'application/octet-stream' : 'application/json', 'X-LearnQuiz': '1' },
     body: data instanceof File ? data : JSON.stringify(data),
+  }).catch(() => {
+    throw new Error('Can’t reach LearnQuiz. Check your connection and try again.')
   })
   if (!response.ok) {
     const body = await response.json().catch(() => null)
@@ -41,7 +46,7 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
     setBusy(true)
     setError('')
     try {
-      await post(path, data)
+      await apiRequest(path, data)
       if (path === '/register') window.location.reload()
       else window.location.assign('/')
     } catch (e) {
@@ -90,10 +95,11 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
           <button type="button" aria-label="Close" disabled={busy} className="size-10 text-2xl"
             onClick={() => dialog.current?.close()}>×</button>
         </div>
+        {register && <p>Your paths and reviews will stay with this account.</p>}
         <label>Email
           <input type="email" name="email" required autoComplete="username" autoFocus />
         </label>
-        <label>Password
+        <label>Password {register && <span className="text-sm">(10–72 bytes)</span>}
           <input type="password" name="password" required autoComplete={register ? 'new-password' : 'current-password'} />
         </label>
         {error && <p role="alert">{error}</p>}
@@ -103,8 +109,8 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
   </>
 }
 
-function NewPath({ geminiAvailable, fileSearchAvailable }: Pick<HomeProps, 'geminiAvailable' | 'fileSearchAvailable'>) {
-  const [topic, setTopic] = useState('')
+function NewPath({ geminiAvailable, fileSearchAvailable, demo, email, paths }: HomeProps) {
+  const [topic, setTopic] = useState(demo ? 'The water cycle' : '')
   const [file, setFile] = useState<File | null>(null)
   const [consent, setConsent] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
@@ -126,8 +132,8 @@ function NewPath({ geminiAvailable, fileSearchAvailable }: Pick<HomeProps, 'gemi
     try {
       const index = file && fileSearchAvailable && consent
       const response = file
-        ? await post(index ? '/paths/document?index=true' : '/paths/document', file)
-        : await post('/paths', { topic: topic.trim() })
+        ? await apiRequest(index ? '/paths/document?index=true' : '/paths/document', file)
+        : await apiRequest('/paths', { topic: topic.trim() })
       const { id, indexed } = await response.json()
       window.location.assign(`/paths/${id}${index && !indexed ? '#index-failed' : ''}`)
     } catch (e) {
@@ -136,10 +142,24 @@ function NewPath({ geminiAvailable, fileSearchAvailable }: Pick<HomeProps, 'gemi
     }
   }
 
-  return <>
-    <img className="mx-auto mb-7 w-48 sm:w-60" src={book} alt="" />
-    <h1>What do you want<br /> to <em>learn?</em></h1>
-    <form className="mx-auto mt-10 max-w-xl" onSubmit={submit}>
+  if (demo) {
+    return <form className="welcome" onSubmit={submit}>
+      <img className="mx-auto mb-7 w-64 sm:w-80" src={water} alt="" />
+      <p className="eyebrow">Science · 3 lessons</p>
+      <h1 className="mt-3">The water <em>cycle</em></h1>
+      <button className="primary mt-8" disabled={busy}>
+        {busy ? 'Opening…' : error ? 'Try again' : email ? 'Start demo' : 'Start as a guest'} <span aria-hidden="true">→</span>
+      </button>
+      {error && <p className="mt-4" role="alert">{error}</p>}
+    </form>
+  }
+
+  return <section className={paths.length ? 'new-path' : 'welcome'}>
+    {paths.length ? <h2>New path</h2> : <>
+      <img className="mx-auto mb-7 w-48 sm:w-60" src={book} alt="" />
+      <h1>What will you <em>learn?</em></h1>
+    </>}
+    <form className="mx-auto mt-6" onSubmit={submit}>
       {file && <p id="file-privacy" className="mb-3 text-sm" role="status">
         When you create a path, LearnQuiz sends the file to Google Gemini and discards the original.
       </p>}
@@ -165,7 +185,7 @@ function NewPath({ geminiAvailable, fileSearchAvailable }: Pick<HomeProps, 'gemi
           }} />}
         <button className="primary shrink-0" aria-describedby={file ? 'file-privacy' : undefined}
           disabled={!geminiAvailable || busy || (!file && !topic.trim())}>
-          {busy ? 'Creating…' : error ? 'Try again' : 'Create path'}
+          {busy ? 'Creating…' : error ? 'Try again' : email || paths.length ? 'Create path' : 'Start as a guest'}
         </button>
       </div>
       {geminiAvailable && <div className="mt-4">
@@ -185,7 +205,7 @@ function NewPath({ geminiAvailable, fileSearchAvailable }: Pick<HomeProps, 'gemi
     </form>
     {!geminiAvailable && <p className="mt-4">Creating new paths is currently unavailable.</p>}
     {error && <p className="mt-4" role="alert">{error}</p>}
-  </>
+  </section>
 }
 
 type Question = { id: string, prompt: string }
@@ -245,7 +265,7 @@ function ReadAloud({ url }: { url: string }) {
     setState('loading')
     try {
       if (!audio.src) {
-        const response = await post(url, {}, controller.signal)
+        const response = await apiRequest(url, {}, controller.signal)
         const clip = await response.blob()
         if (controller.signal.aborted) return
         audio.src = URL.createObjectURL(clip)
@@ -297,32 +317,82 @@ function searchSuggestions(html: string) {
   if (markup.querySelector('a[href]')) return markup
 }
 
-function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path']>, geminiAvailable: boolean }) {
+function savedQuiz(key: string) {
+  try {
+    return sessionStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function saveQuiz(key: string, value: string | null) {
+  try {
+    if (value) sessionStorage.setItem(key, value)
+    else sessionStorage.removeItem(key)
+  } catch {
+    return
+  }
+}
+
+function Lessons({ path, geminiAvailable, demo, fileSearchAvailable, fileIndexed }: HomeProps & { path: NonNullable<HomeProps['path']> }) {
+  const key = `quiz:${path.id}`
   const [active, setActive] = useState<number | null>(null)
   const [question, setQuestion] = useState<Question | null>(null)
   const [answer, setAnswer] = useState('')
   const [result, setResult] = useState<(Result & { markup?: DocumentFragment }) | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [resuming, setResuming] = useState(() => savedQuiz(key))
+  const startButtons = useRef<(HTMLButtonElement | null)[]>([])
+
+  async function resume(id: string) {
+    setBusy(true)
+    setError('')
+    try {
+      const response = await apiRequest(`/questions/${encodeURIComponent(id)}`)
+      const data = await response.json()
+      if (data.pathId !== path.id) throw new Error('This quiz belongs to a different path.')
+      setActive(data.lesson - 1)
+      setQuestion({ id, prompt: data.prompt })
+      setAnswer(data.submission ?? savedQuiz(key + ':draft') ?? '')
+      setResult(data.result)
+      setResuming(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (resuming) resume(resuming)
+  }, [resuming])
 
   function advance(next: Question | null) {
+    saveQuiz(key, next?.id ?? null)
+    saveQuiz(key + ':draft', null)
+    setResuming(null)
     setQuestion(next)
-    if (!next) setActive(null)
+    if (!next) {
+      const index = active ?? 0
+      setActive(null)
+      requestAnimationFrame(() => startButtons.current[index]?.focus())
+    }
     setAnswer('')
     setResult(null)
     setError('')
   }
 
-  async function request(index: number) {
+  async function submit(index: number) {
     setActive(index)
     setBusy(true)
     setError('')
     try {
       if (!question) {
-        const response = await post(`/quizzes/${path.id}/${index + 1}`, {})
-        setQuestion(await response.json())
+        const response = await apiRequest(`/quizzes/${path.id}/${index + 1}`, {})
+        advance(await response.json())
       } else {
-        const response = await post(`/questions/${question.id}/answer`, { answer: answer.trim() })
+        const response = await apiRequest(`/questions/${question.id}/answer`, { answer: answer.trim() })
         const data: Result = await response.json()
         if (data.suggestions === undefined && data.sources === undefined) {
           setResult(data)
@@ -333,6 +403,7 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
           }
           setResult({ ...data, markup })
         }
+        saveQuiz(key + ':draft', null)
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Please try again.')
@@ -341,57 +412,82 @@ function Lessons({ path, geminiAvailable }: { path: NonNullable<HomeProps['path'
     }
   }
 
-  return <ol className="mt-10 list-decimal space-y-8 pl-10 marker:font-bold marker:text-(--violet)">
-    {path.lessons.map((lesson, index) => <li key={index} className="pl-2">
-      <h2>{lesson.title}</h2>
-      <p className="mt-2 text-lg">{lesson.objective}</p>
-      {geminiAvailable && !path.fromDocument && (active === null || active === index) && <div className="mt-4 grid gap-4">
-        {!question ? <button className="secondary justify-self-start" disabled={busy}
-          onClick={() => request(index)}>{busy ? 'Preparing quiz…' : 'Start quiz'}</button> :
-          <form className="grid gap-4" onSubmit={event => {
-            event.preventDefault()
-            if (!busy && !result && answer.trim()) request(index)
-          }}>
-            <p className="text-xl font-semibold" id="prompt">{question.prompt}</p>
-            {result ? <>
-              <p>Your answer was <q>{answer.trim()}</q></p>
-              <div className="border-l-4 border-(--violet) pl-4">
-                <h3 className="text-lg font-bold" tabIndex={-1} ref={node => node?.focus()}>{verdicts[result.grade]}</h3>
-                <p className="mt-1">{result.feedback}</p>
-              </div>
-              {result.speechUrl && <ReadAloud key={question.id} url={result.speechUrl} />}
-              <div>
-                <h3 className="font-bold">Verified answer</h3>
-                <p className="mt-1 whitespace-pre-line">{result.answer}</p>
-              </div>
-              {result.sources && <ul aria-label="Sources" className="space-y-1">
-                {result.sources.map(({ title, uri }) => <li key={uri}>
-                  <a className="text-(--violet) underline" href={uri} target="_blank" rel="noopener noreferrer">{title}</a>
-                </li>)}
-              </ul>}
-              <meta name="referrer" content="no-referrer" />
-              <div className="min-w-0 [contain:content]" ref={node => {
-                if (!node || !result.markup) return
-                const root = node.shadowRoot ?? node.attachShadow({ mode: 'open' })
-                root.replaceChildren(result.markup.cloneNode(true))
-              }} />
-              <button type="button" className="primary justify-self-start"
-                onClick={() => advance(result.next)}>{result.next ? 'Next question' : 'Finish quiz'}</button>
-            </> : <>
-              <input className="border border-[#ccc6d8] bg-white" aria-labelledby="prompt" autoFocus
-                placeholder="Your answer" value={answer} maxLength={500} required disabled={busy}
-                onChange={event => setAnswer(event.target.value)} />
-              <button className="primary justify-self-start" disabled={busy || !answer.trim()}>
-                {busy ? 'Grading…' : 'Submit answer'}
-              </button>
-            </>}
-          </form>}
-        {error && <p role="alert">{error}</p>}
-        {active === index && !result && !busy && <button className="justify-self-start"
-          onClick={() => advance(null)}>Exit quiz</button>}
-      </div>}
-    </li>)}
-  </ol>
+  if (resuming) return <div className="grid justify-items-start gap-4">
+    {error ? <>
+      <p role="alert">{error}</p>
+      <button className="primary" onClick={() => resume(resuming)}>Try again</button>
+      <button onClick={() => advance(null)}>Exit quiz</button>
+    </> : <p role="status">Resuming quiz…</p>}
+  </div>
+
+  if (question && active !== null) return <>
+    <button className="back" disabled={busy} onClick={() => advance(null)}>← Exit quiz</button>
+    <p className="eyebrow mt-6">Lesson {active + 1} · {path.lessons[active].title}</p>
+    <h1 className="question" id="prompt">{question.prompt}</h1>
+    {result ? <section className="mt-5 grid gap-4">
+      <p>Your answer was <q>{answer.trim()}</q></p>
+      <div className={`feedback ${result.grade}`}>
+        <h2 className="font-bold" tabIndex={-1} ref={node => node?.focus()}>{verdicts[result.grade]}</h2>
+        <p className="mt-1">{result.feedback}</p>
+        <p className="mt-3 whitespace-pre-line"><strong>{demo ? 'Sample answer' : 'Verified answer'}</strong> · {result.answer}</p>
+      </div>
+      {result.speechUrl && <ReadAloud key={question.id} url={result.speechUrl} />}
+      {result.sources && <ul aria-label="Sources" className="space-y-1">
+        {result.sources.map(({ title, uri }) => <li key={uri}>
+          <a className="text-(--violet) underline" href={uri} target="_blank" rel="noopener noreferrer">{title}</a>
+        </li>)}
+      </ul>}
+      <meta name="referrer" content="no-referrer" />
+      {result.markup && <div className="min-w-0 [contain:content]" ref={node => {
+        if (!node || !result.markup) return
+        const root = node.shadowRoot ?? node.attachShadow({ mode: 'open' })
+        root.replaceChildren(result.markup.cloneNode(true))
+      }} />}
+      <button className="primary justify-self-start" onClick={() => {
+        advance(result.next)
+        if (!result.next) window.location.assign('/#review')
+      }}>{result.next ? 'Next question' : 'Finish & see review'} <span aria-hidden="true">→</span></button>
+    </section> : <form className="mt-7 grid gap-4" onSubmit={event => {
+      event.preventDefault()
+      if (!busy && answer.trim()) submit(active)
+    }}>
+      <input key={question.id} className="border border-[#ccc6d8] bg-white" aria-labelledby="prompt" autoFocus
+        placeholder={demo ? 'One-word answer' : 'Your answer'} value={answer} maxLength={500} required readOnly={busy}
+        onChange={event => {
+          setAnswer(event.target.value)
+          saveQuiz(key + ':draft', event.target.value)
+          setError('')
+        }} />
+      <button className="primary justify-self-start" disabled={busy || !answer.trim()}>
+        {busy ? 'Checking…' : error ? 'Try again' : 'Check answer'}
+      </button>
+      {error && <p role="alert">{error}</p>}
+    </form>}
+  </>
+
+  return <>
+    <a className="back" href="/">← Home</a>
+    <p className="eyebrow mt-6">Learning path · {path.lessons.length} lessons</p>
+    <h1 className="mt-2">{path.topic}</h1>
+    {fileIndexed && <FileSearch key={`file-${path.id}`} path={path} available={fileSearchAvailable} />}
+    {path.fromDocument && !fileIndexed && window.location.hash === '#index-failed' &&
+      <p className="mt-6" role="status">We couldn’t index the transcript for questions. Your lessons are saved and ready to use.</p>}
+    <ol className="lessons mt-7">
+      {path.lessons.map((lesson, index) => <li key={index}>
+        <span className="number" aria-hidden="true">{index + 1}</span>
+        <div>
+          <h2>{lesson.title}</h2>
+          <p className="mt-1">{lesson.objective}</p>
+          {active === index && error && <p className="mt-3" role="alert">{error}</p>}
+        </div>
+        {geminiAvailable && !path.fromDocument && <button className={index === 0 ? 'primary' : 'secondary'}
+          ref={node => { startButtons.current[index] = node }}
+          aria-label={`${active === index && error ? 'Try again' : 'Start quiz'}: ${lesson.title}`} disabled={busy} onClick={() => submit(index)}>
+          {active === index && busy ? 'Preparing…' : active === index && error ? 'Try again' : 'Start quiz'}
+        </button>}
+      </li>)}
+    </ol>
+  </>
 }
 
 function FileSearch({ path, available }: { path: NonNullable<HomeProps['path']>, available: boolean }) {
@@ -407,7 +503,7 @@ function FileSearch({ path, available }: { path: NonNullable<HomeProps['path']>,
     setError('')
     setResult(null)
     try {
-      const response = await post(`/files/${path.id}/${action}`, action === 'ask' ? { question: question.trim(), position } : {})
+      const response = await apiRequest(`/files/${path.id}/${action}`, action === 'ask' ? { question: question.trim(), position } : {})
       if (action === 'ask') setResult(await response.json())
       else setRemoved(true)
     } catch (e) {
@@ -453,41 +549,66 @@ function FileSearch({ path, available }: { path: NonNullable<HomeProps['path']>,
   </div>
 }
 
-function Home({ email, geminiAvailable, fileSearchAvailable, fileIndexed, nextReview, paths, path }: HomeProps) {
+function ResetDemo() {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function reset() {
+    if (!window.confirm('Delete this demo guest’s paths and reviews and start over?')) return
+    setBusy(true)
+    setError('')
+    try {
+      await apiRequest('/demo/reset', {})
+      window.location.replace('/')
+    } catch (e) {
+      setBusy(false)
+      setError(e instanceof Error ? e.message : 'Please try again.')
+    }
+  }
+
+  return <div className="mt-6">
+    <button className="back" disabled={busy} onClick={reset}>Reset demo</button>
+    {error && <p role="alert">{error}</p>}
+  </div>
+}
+
+function Home(props: HomeProps) {
+  const { email, demo, geminiAvailable, nextReview, reviewAt, paths, path } = props
+  const date = reviewAt ? new Date(reviewAt * 1000) : null
   return <>
-    <header className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-10">
+    <header className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-4 sm:px-10 sm:py-6">
       <a href="/" className="flex items-center gap-2 text-xl font-bold tracking-tight">
-        <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" fill="var(--violet)">
+        <svg width="28" height="28" viewBox="0 0 30 30" aria-hidden="true" fill="var(--violet)">
           <path d="M1 4q8 0 13 5v18Q9 22 1 22zm28 0q-8 0-13 5v18q5-5 13-5z"/>
         </svg>
-        LearnQuiz Gemini
+        <span>LearnQuiz<span className="max-sm:sr-only"> Gemini</span></span>
       </a>
       <Account email={email} />
     </header>
-    <main className="mx-auto max-w-3xl px-5 pt-[8vh] pb-12 text-center wrap-anywhere">
-      {path ? <article className="mx-auto max-w-xl text-left">
-        <a href="/" className="font-semibold text-(--violet) hover:underline">← New topic</a>
-        <h1 className="mt-6 text-4xl! sm:text-6xl!">{path.topic}</h1>
-        {fileIndexed && <FileSearch key={`file-${path.id}`} path={path} available={fileSearchAvailable} />}
-        {path.fromDocument && !fileIndexed && window.location.hash === '#index-failed' &&
-          <p className="mt-6" role="status">We couldn’t index the transcript for questions. Your lessons are saved and ready to use.</p>}
-        <Lessons key={path.id} path={path} geminiAvailable={geminiAvailable} />
-      </article> : <NewPath geminiAvailable={geminiAvailable} fileSearchAvailable={fileSearchAvailable} />}
-      {!path && <section aria-labelledby="review" className="mx-auto mt-12 max-w-xl text-left">
-        <h2 id="review">Next review</h2>
-        <p className="mt-4 whitespace-pre-wrap">{nextReview?.prompt ?? 'No reviews due right now.'}</p>
-      </section>}
-      {paths.length > 0 && <nav aria-labelledby="saved" className="mx-auto mt-12 max-w-xl text-left">
-        <h2 id="saved">Saved paths</h2>
-        <ul className="mt-4 divide-y divide-[#ded9e8]">
-          {paths.map(saved => <li key={saved.id}>
-            <a href={`/paths/${saved.id}`} aria-current={path?.id === saved.id ? 'page' : undefined}
-              className="block py-3 font-semibold text-(--violet) hover:underline aria-[current=page]:underline">
-              {saved.topic}
-            </a>
-          </li>)}
-        </ul>
-      </nav>}
+    {geminiAvailable && <p className="banner">{demo ? 'Local demo · Sample content and grading' : 'Live generation with Gemini'}</p>}
+    <main className="mx-auto max-w-2xl px-5 pt-7 pb-14 wrap-anywhere sm:pt-12">
+      {path ? <article>
+        <Lessons key={path.id} {...props} path={path} />
+      </article> : <>
+        {nextReview && <section id="review" className="review" aria-labelledby="review-title">
+          <h1 id="review-title">Next review</h1>
+          <p className="eyebrow mt-4">{date ? <time dateTime={date.toISOString()}>
+            {date.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+          </time> : 'Due now'}</p>
+          <p className="mt-2 text-xl font-medium whitespace-pre-wrap">{nextReview.prompt}</p>
+        </section>}
+        {paths.length > 0 && <nav aria-labelledby="saved" className={nextReview ? 'mt-10' : ''}>
+          {nextReview ? <h2 id="saved">Saved paths</h2> : <h1 id="saved">Saved paths</h1>}
+          <ul className="mt-4 divide-y divide-[#ded9e8]">
+            {paths.map(saved => <li key={saved.id}>
+              <a href={`/paths/${saved.id}`} className="flex justify-between gap-4 py-4 text-lg font-semibold text-(--violet) hover:underline">
+                {saved.topic} <span aria-hidden="true">→</span>
+              </a>
+            </li>)}
+          </ul>
+        </nav>}
+        {demo && paths.length ? !email && <ResetDemo /> : <NewPath {...props} />}
+      </>}
     </main>
   </>
 }

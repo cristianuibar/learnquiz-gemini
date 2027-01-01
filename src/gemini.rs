@@ -1,3 +1,4 @@
+pub mod grade;
 pub mod quiz;
 
 use std::{env, time::Duration};

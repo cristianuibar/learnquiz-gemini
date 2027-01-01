@@ -31,7 +31,7 @@ Record the SHA, archive digest and architecture with the change. Reject a requir
 
 **Stop before touching the target, secrets, DNS or proxy.** Obtain Cristian's explicit approval for the 7 January window, exact revision and digest, site, database, spend caps and rollback plan. Green CI alone grants no permission. The following steps are for the approved operator. Keep traffic in maintenance mode until the checks pass.
 
-After approval, confirm Ubuntu 24.04, `uname -m`, `getconf GNU_LIBC_VERSION`, a free `127.0.0.1:8000`, PostgreSQL 16 client tools, a readable CA store and a proxy that can reach the app's loopback. Stop if Enhance uses a separate network namespace without a supported loopback bridge. Never expose port 8000 publicly.
+After approval, confirm Ubuntu 24.04, `uname -m`, `getconf GNU_LIBC_VERSION`, a free `127.0.0.1:8000`, PostgreSQL 16 client tools, executable `/usr/bin/prlimit` from util-linux for PDF checks, a readable CA store and a proxy that can reach the app's loopback. Stop if Enhance uses a separate network namespace without a supported loopback bridge. Never expose port 8000 publicly.
 
 ## Provision PostgreSQL once
 
@@ -65,7 +65,7 @@ Set these in the site's private server process environment. The app reads them a
 | `GEMINI_USER_DAILY_CENTS` | `0` | Per guest or account. Unset defaults to 150 US cents. |
 | `GEMINI_GLOBAL_DAILY_CENTS` | `0` | Across all learners. Unset defaults to 2,000 US cents. |
 
-Either zero cap blocks new reservations. With a key present, the form still appears and returns 429 at the cap. Use nonnegative whole cents. Each attempt, including each of up to two retries, reserves $0.002 against both UTC-day limits before sending. Failures retain their reservations. A fresh guest can get another per-user allowance. The global limit still applies. These are estimates for this database only. Check [pricing and assumptions](../README.md#gemini-and-spending), configure provider quotas and billing alerts, and monitor actual usage. Alerts alone cannot stop spend.
+Either zero cap blocks new reservations. With a key present, the form still appears and returns 429 at the cap. Use nonnegative whole cents. Each attempt, including each of up to two retries, reserves $0.002 for a topic or $0.007 for a file against both UTC-day limits before sending. Failures retain their reservations. A fresh guest can get another per-user allowance. The global limit still applies. These are estimates for this database only. Check [pricing and assumptions](../README.md#gemini-and-spending), configure provider quotas and billing alerts, and monitor actual usage. Alerts alone cannot stop spend.
 
 Use Enhance's persistent application facility or a host-managed supervisor that survives container restarts. There is no `systemctl --user`. Configure one foreground process as the site account with the following settings, substituting the private site path outside the document root.
 
@@ -105,6 +105,9 @@ Use Enhance's managed certificate and renewal for the approved hostname. Redirec
 
 ```nginx
 location / {
+    client_max_body_size 5m;
+    proxy_http_version 1.1;
+    proxy_request_buffering off;
     proxy_pass http://127.0.0.1:8000;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto https;
@@ -115,7 +118,7 @@ location / {
 }
 ```
 
-Preserve cookies, `Set-Cookie`, `X-LearnQuiz`, Inertia headers and the app's private cache directives. Keep requests same-origin. With maintenance bypass for the operator, set `origin` to the approved HTTPS origin without a trailing slash. Check for HTTP 200 on all six requests.
+Allow 5 MiB uploads through each proxy. Disable request body logging and disk buffering for uploads. Preserve cookies, `Set-Cookie`, `X-LearnQuiz`, Inertia headers and the app's private cache directives. Keep requests same-origin. With maintenance bypass for the operator, set `origin` to the approved HTTPS origin without a trailing slash. Check for HTTP 200 on all six requests.
 
 ```bash
 for base in http://127.0.0.1:8000 "$origin"; do

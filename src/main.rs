@@ -1,21 +1,24 @@
 mod auth;
+mod document;
 mod gemini;
 mod quiz;
 #[cfg(test)]
 mod tests;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use gemini::Gemini;
+use gemini::{Gemini, Source};
 use laravel::inertia::{Config, Inertia};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -24,8 +27,15 @@ struct App {
     gemini: Gemini,
 }
 
+fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--check-pdf") {
+        return document::check_pdf();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
     let gemini = Gemini::from_env(pool.clone())?;
     sqlx::migrate!().run(&pool).await?;
@@ -44,6 +54,10 @@ fn router(app: App) -> Router {
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
         .route("/paths", post(create_path))
+        .route(
+            "/paths/document",
+            post(create_document_path).layer(Extension(Arc::new(Semaphore::new(3)))),
+        )
         .route("/paths/{id}", get(home))
         .merge(quiz::routes())
         .layer(DefaultBodyLimit::max(4096))
@@ -73,6 +87,8 @@ impl From<sqlx::Error> for Failure {
 struct SavedPath {
     id: Uuid,
     topic: String,
+    #[serde(skip)]
+    from_document: bool,
 }
 
 async fn home(
@@ -83,7 +99,7 @@ async fn home(
 ) -> Result<Response, Failure> {
     let (learner, email, cookie) = auth::visit(&app.pool, &headers).await?;
     let paths = sqlx::query_as::<_, SavedPath>(
-        "SELECT id, topic FROM learning_paths WHERE learner_id = $1 ORDER BY created_at DESC, id",
+        "SELECT id, topic, from_document FROM learning_paths WHERE learner_id = $1 ORDER BY created_at DESC, id",
     )
     .bind(learner)
     .fetch_all(&app.pool)
@@ -99,7 +115,9 @@ async fn home(
         .bind(id)
         .fetch_all(&app.pool)
         .await?;
-        Some(json!({"id": id, "topic": saved.topic, "lessons": lessons}))
+        Some(
+            json!({"id": id, "topic": saved.topic, "fromDocument": saved.from_document, "lessons": lessons}),
+        )
     } else {
         None
     };
@@ -144,17 +162,41 @@ async fn create_path(
 ) -> Result<impl IntoResponse, Failure> {
     let learner = auth::session(&app.pool, &headers).await?;
     let topic = input.topic.trim();
-    if topic.is_empty() || topic.contains(char::is_control) || topic.chars().count() > 200 {
+    if !gemini::valid_topic(topic) {
         return Err(Failure(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Enter a topic of up to 200 characters.",
         ));
     }
-    let lessons = app
+    generate_path(app, learner.id, Source::Topic(topic.to_owned())).await
+}
+
+async fn create_document_path(
+    State(app): State<App>,
+    Extension(uploads): Extension<Arc<Semaphore>>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Result<impl IntoResponse, Failure> {
+    let learner = auth::session(&app.pool, &headers).await?;
+    let (source, _permit) = document::read(body, uploads).await?;
+    generate_path(app, learner.id, source).await
+}
+
+async fn generate_path(
+    app: App,
+    learner: Uuid,
+    source: Source,
+) -> Result<impl IntoResponse, Failure> {
+    let from_document = matches!(source, Source::Document { .. });
+    let path = app
         .gemini
-        .generate(learner.id, topic)
+        .generate(learner, source)
         .await
         .map_err(|error| match error {
+            gemini::Error::Unreadable => Failure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Couldn't read learning material. Try a clearer photo or another document.",
+            ),
             gemini::Error::Budget => Failure(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Today's limit has been reached. Try again after midnight UTC.",
@@ -175,13 +217,14 @@ async fn create_path(
 
     let mut tx = app.pool.begin().await?;
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO learning_paths (learner_id, topic) VALUES ($1, $2) RETURNING id",
+        "INSERT INTO learning_paths (learner_id, topic, from_document) VALUES ($1, $2, $3) RETURNING id",
     )
-    .bind(learner.id)
-    .bind(topic)
+    .bind(learner)
+    .bind(path.topic)
+    .bind(from_document)
     .fetch_one(&mut *tx)
     .await?;
-    for (position, lesson) in (1_i16..).zip(lessons) {
+    for (position, lesson) in (1_i16..).zip(path.lessons) {
         sqlx::query(
             "INSERT INTO lessons (path_id, position, title, objective) VALUES ($1, $2, $3, $4)",
         )

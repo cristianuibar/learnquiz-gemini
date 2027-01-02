@@ -56,6 +56,18 @@ fn invalid_drafts() -> Response {
     )
 }
 
+fn one_valid_draft() -> Response {
+    candidate(
+        "STOP",
+        json!([
+            {"prompt":FIRST,"answer":WEIGHT,"fact":1},
+            {"prompt":"Regarding the state of weight, what formula relates weight to mass?","answer":FORMULA,"fact":2},
+            {"prompt":"What is weight? What is mass?","answer":FORMULA,"fact":2}
+        ])
+        .to_string(),
+    )
+}
+
 fn grounding_with_queries(queries: Value) -> Value {
     let facts = [WEIGHT_FACT, FORMULA_FACT, UNIT_FACT, EXTRA_FACT];
     let text = facts
@@ -363,7 +375,7 @@ async fn overlong_questions_are_rejected_before_a_valid_retry_and_invalid_grades
     let failures = invalid.len();
     let mut responses = vec![
         Json(grounding()).into_response(),
-        invalid_drafts(),
+        one_valid_draft(),
         invalid_drafts(),
         Json(grounding()).into_response(),
         drafts(),

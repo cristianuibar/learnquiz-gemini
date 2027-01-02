@@ -89,6 +89,9 @@ impl Gemini {
                 break;
             }
         }
+        if questions.len() < 2 {
+            return Ok(Vec::new());
+        }
         Ok(questions)
     }
 

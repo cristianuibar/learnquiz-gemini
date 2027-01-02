@@ -44,7 +44,7 @@ Point to **Sample source · USGS Water Cycle** below the correction. Stay on thi
 
 Choose **Next question**. Type `sun`, choose **Check answer** and pause on **Correct**.
 
-> So what star supplies the energy for evaporation? I’m thinking of that warm puddle again. The Sun! Its energy helps water molecules escape the surface.
+> So what star supplies the energy that drives ocean evaporation? I’m thinking of that warm puddle again. The Sun! Its energy helps water molecules escape the surface.
 
 ### 1:08–1:20 · Return to the first question
 

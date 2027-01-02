@@ -25,13 +25,13 @@ tar -czf "$revision.tar.gz" -C target/release learnquiz-gemini -C ../.. public/a
 sha256sum "$revision.tar.gz"
 ```
 
-Record the SHA, archive digest and architecture with the change. Reject a required glibc version above 2.39. Rebuild on the matching Ubuntu image if the ABI is wrong. Never replace the container's libc. The binary embeds the HTML shell and SQLx migrations. Ship the entire matching `public/assets` directory alongside it. Node and Cargo are build tools only.
+Record the SHA, archive digest and architecture with the change. Reject a required glibc version above 2.39. Rebuild on the matching Ubuntu image if the ABI is wrong. Never replace the container's libc. The binary embeds the HTML shell, SQLx migrations and the checkout commit used as the asset URL version. Build from a Git checkout so Cargo can read that commit; the existing fresh-checkout release build needs no extra build-time or runtime setting. Ship the entire matching `public/assets` directory alongside it. Node and Cargo are build tools only.
 
 ## Approval gate
 
 **Stop before touching the target, secrets, DNS or proxy.** Obtain Cristian's explicit approval for the 7 January window, exact revision and digest, site, database, spend caps and rollback plan. Green CI alone grants no permission. The following steps are for the approved operator. Keep traffic in maintenance mode until the checks pass.
 
-After approval, confirm Ubuntu 24.04, `uname -m`, `getconf GNU_LIBC_VERSION`, a free `127.0.0.1:8000`, PostgreSQL 16 client tools, executable `/usr/bin/prlimit` from util-linux for PDF checks, a readable CA store and a proxy that can reach the app's loopback. Stop if Enhance uses a separate network namespace without a supported loopback bridge. Never expose port 8000 publicly.
+After approval, confirm Ubuntu 24.04, `uname -m`, `getconf GNU_LIBC_VERSION`, a free port 8000 in the site's network namespace, PostgreSQL 16 client tools, executable `/usr/bin/prlimit` from util-linux for PDF checks, a readable CA store and a proxy that can reach the app at that namespace address. Confirm the host firewall keeps port 8000 private. Never expose port 8000 publicly.
 
 ## Provision PostgreSQL once
 
@@ -60,12 +60,15 @@ Set these in the site's private server process environment. The app reads them a
 
 | Variable | Initial setting | Effect |
 | --- | --- | --- |
+| `BIND_ADDR` | `0.0.0.0:8000` | Listen address. Unset defaults to `127.0.0.1:8000`. Production on Enhance uses `0.0.0.0:8000` because the proxy reaches the site across its network namespace. |
 | `DATABASE_URL` | `postgres:///learnquiz?host=/var/run/postgresql&port=5432&user=learnquiz` | Required SQLx socket connection. Enter the literal value in the panel. |
 | `GEMINI_API_KEY` | Omit | Only the Rust process may receive the restricted Gemini key through secret injection. With no key, invited users can still log in and reopen saved paths. |
 | `GEMINI_USER_DAILY_CENTS` | `0` | Per account. Unset defaults to 150 US cents. |
 | `GEMINI_GLOBAL_DAILY_CENTS` | `0` | Across all learners. Unset defaults to 2,000 US cents. |
 
-Either zero cap blocks new reservations. With a key present, the form still appears for logged-in users and returns 429 at the cap. Use nonnegative whole cents. Each attempt, including each of up to two retries, reserves $0.002 for a topic or $0.007 for a file against both UTC-day limits before sending. Failures retain their reservations. These are estimates for this database only. Check [pricing and assumptions](../README.md#gemini-and-spending), configure provider quotas and billing alerts, and monitor actual usage. Alerts alone cannot stop spend.
+With `BIND_ADDR=0.0.0.0:8000`, the app relies on the host's network namespace and firewall, not loopback, for isolation. Confirm only the platform proxy can reach port 8000.
+
+Either zero cap blocks new reservations. With a key present, the form still appears for logged-in users and returns 429 at the cap. Use nonnegative whole cents. Each model attempt reserves $0.002 for a topic or $0.007 for a file against both UTC-day limits before sending. Attempts that fail before a billable response release their reservations. A 429 is retried at most once, only when Google supplies `Retry-After` or `retryDelay`; a requested delay over 30 seconds fails fast instead of retrying. Other transient server errors, timeouts and connection failures can retry twice. Successful HTTP responses keep their reservations even when unusable, and interrupted in-flight attempts remain reserved because their provider outcome is unknown. `gemini_model_calls` records operation, attempt, status and outcome for paid model attempts, linked to the estimate and reservation state in `gemini_reservations`, without prompts, answers or documents. These are estimates for this database only. Check [pricing and assumptions](../README.md#gemini-and-spending), configure provider quotas and billing alerts, and monitor actual usage. Alerts alone cannot stop spend.
 
 Use Enhance's persistent application facility or a host-managed supervisor that survives container restarts. There is no `systemctl --user`. Configure one foreground process as the site account with the following settings, substituting the private site path outside the document root.
 
@@ -97,7 +100,7 @@ readlink current || true
 ln -s "releases/$revision" current.new && mv -Tf current.new current
 ```
 
-**Start the persistent app.** It connects, reads the Gemini settings, runs pending embedded migrations and only then binds to `127.0.0.1:8000`. Do not apply the SQL files manually. Check `psql -X -c 'SELECT version, success FROM _sqlx_migrations ORDER BY version'` against the release's [migrations](../migrations). All versions must be present and successful. Stop a restart loop and investigate any mismatch. Never edit migration history to force startup.
+**Start the persistent app.** It reads the Gemini settings, runs pending embedded migrations and serves on `BIND_ADDR` (default `127.0.0.1:8000`). Do not apply the SQL files manually. Check `psql -X -c 'SELECT version, success FROM _sqlx_migrations ORDER BY version'` against the release's [migrations](../migrations). All versions must be present and successful. Stop a restart loop and investigate any mismatch. Never edit migration history to force startup.
 
 ## Create the judge account
 
@@ -111,7 +114,7 @@ The command runs pending migrations and refuses duplicates. If stdin is empty, a
 
 ## Serve HTTPS and check the release
 
-Use Enhance's managed certificate and renewal for the approved hostname. Redirect HTTP to HTTPS. Proxy all paths, including `/assets/`, to the same process. For an Nginx HTTPS virtual host, the equivalent location is below. Use the panel's supported configuration mechanism and validate before reloading. Disable site and CDN caching, including for the stable JS and CSS filenames. Purge old cached assets on cutover and rollback.
+Use Enhance's managed certificate and renewal for the approved hostname. Redirect HTTP to HTTPS. Proxy all paths, including `/assets/`, to the same process. On Dragon the platform proxy is outside the site's network namespace, so configure the upstream as the site's namespace address on port 8000 rather than loopback. For an Nginx HTTPS virtual host in the same namespace, the equivalent location is below. Use the panel's supported configuration mechanism and validate before reloading. Disable site and CDN caching. Do not add or override `Cache-Control` at the proxy: the app sends `Cache-Control: no-cache` for every `/assets/` response and changes the asset query string when the release commit changes. Browsers can still revalidate with the file validators. Purge old cached assets on cutover and rollback.
 
 ```nginx
 location / {
@@ -124,7 +127,6 @@ location / {
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_read_timeout 60s;
     proxy_cache off;
-    add_header Cache-Control "no-store" always;
 }
 ```
 
@@ -138,7 +140,7 @@ for base in http://127.0.0.1:8000 "$origin"; do
 done
 ```
 
-- Confirm JS, CSS and HTML content types, a valid certificate and the HTTP redirect. In a fresh browser session verify that only the invitation login is shown and there is no session cookie. Log in with an invited account and verify that a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
+- Confirm JS and CSS responses include `Cache-Control: no-cache`, the HTML asset URLs include `?v=<release commit>`, content types are correct, the certificate is valid and HTTP redirects. In a fresh browser session verify that only the invitation login is shown and there is no session cookie. Log in with an invited account and verify that a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
 - There is no dedicated health route. A fresh `GET /` renders the login page without writing a learner or session. Use `GET /assets/app.css` for repeated liveness probes and `psql -X -c 'SELECT 1'` separately for database connectivity. Alert on failures.
 - Confirm the offline state before enabling spend. Only with approved limits, inject the server key, set both caps and restart. Verify the expected form state without submitting a paid request. Check the supervisor restarts the app with its working directory and environment intact before opening traffic.
 
@@ -184,7 +186,7 @@ Record only UTC time, release SHA, route without query, status, exit code and sa
 | HTML loads without styles or scripts | Supervisor working directory, matching asset pair, proxy path and stale cache |
 | Login loops or 401/403 | HTTPS and cookie scope, forwarded cookies and `X-LearnQuiz: 1` on same-origin POSTs |
 | 429 | Distinguish auth throttling from preview spend limits. Check UTC day and both caps. |
-| 502/503 | Check loopback first. For previews, check key presence without printing it, database availability, provider status, outbound HTTPS and quotas. |
+| 502/503 | Check the configured `BIND_ADDR` and namespace route first. For previews, check key presence without printing it, database availability, provider status, outbound HTTPS and quotas. |
 
 ## Rehearsal record · 1 January 2027
 

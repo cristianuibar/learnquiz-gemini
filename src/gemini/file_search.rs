@@ -1,4 +1,4 @@
-use super::{Error, Gemini, Source, candidate_text};
+use super::{Error, Gemini, Source, SpendReservation, candidate_text};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -33,7 +33,7 @@ impl Gemini {
             "contents":[{"role":"user","parts":[{"inlineData":{"mimeType":mime_type,"data":data}}]}],
             "generationConfig":{"maxOutputTokens":4096,"thinkingConfig":{"thinkingLevel":"MINIMAL"}}
         });
-        let candidate = self.request(learner, body, TRANSCRIBE_MICROS).await?;
+        let candidate = self.request_text(learner, body, TRANSCRIBE_MICROS).await?;
         let text = candidate_text(&candidate)?.trim();
         if text.is_empty() || text.len() > MAX_TRANSCRIPT {
             return Err(Error::Unreadable);
@@ -41,21 +41,52 @@ impl Gemini {
         Ok(text.to_owned())
     }
 
-    pub async fn create_store(&self, learner: Uuid) -> Result<String, Error> {
-        self.record_spend(learner, INDEX_MICROS, true).await?;
-        let result = send(
-            self.file_request(Method::POST, "/v1beta/fileSearchStores")?
-                .json(&json!({"embeddingModel":"models/gemini-embedding-2"})),
-        )
-        .await?;
-        let name = result["name"].as_str().ok_or(Error::Upstream)?;
-        if !valid_resource(name, "fileSearchStores/") {
+    pub(crate) async fn create_store(
+        &self,
+        learner: Uuid,
+    ) -> Result<(String, SpendReservation, Uuid), Error> {
+        let request = self
+            .file_request(Method::POST, "/v1beta/fileSearchStores")?
+            .json(&json!({"embeddingModel":"models/gemini-embedding-2"}));
+        let reservation = self.reserve_spend(learner, INDEX_MICROS).await?;
+        let request_id = Uuid::new_v4();
+        let call = self
+            .start_attempt(&reservation, "fileSearchStore", request_id, 0)
+            .await?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                self.finish_attempt(&call, None, "failed").await?;
+                self.finish_reservation(&reservation, false).await?;
+                return Err(Error::Upstream);
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            self.finish_attempt(&call, Some(status), "failed").await?;
+            self.finish_reservation(&reservation, false).await?;
             return Err(Error::Upstream);
         }
-        Ok(name.to_owned())
+        self.finish_attempt(&call, Some(status), "success").await?;
+        let result: Result<Value, reqwest::Error> = response.json().await;
+        let name = result
+            .ok()
+            .and_then(|result| result["name"].as_str().map(str::to_owned))
+            .filter(|name| valid_resource(name, "fileSearchStores/"));
+        let Some(name) = name else {
+            self.finish_reservation(&reservation, false).await?;
+            return Err(Error::Upstream);
+        };
+        Ok((name, reservation, request_id))
     }
 
-    pub async fn upload_transcript(&self, store: &str, text: &str) -> Result<(), Error> {
+    pub(crate) async fn upload_transcript(
+        &self,
+        store: &str,
+        text: &str,
+        reservation: SpendReservation,
+        request_id: Uuid,
+    ) -> Result<(), Error> {
         let boundary = Uuid::new_v4().simple();
         let metadata = json!({
             "mimeType":"text/plain",
@@ -65,18 +96,41 @@ impl Gemini {
         let body = format!(
             "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: text/plain\r\n\r\n{text}\r\n--{boundary}--\r\n"
         );
-        let mut operation = send(
-            self.file_request(
-                Method::POST,
-                &format!("/upload/v1beta/{store}:uploadToFileSearchStore?uploadType=multipart"),
-            )?
-            .header(
-                "Content-Type",
-                format!("multipart/related; boundary={boundary}"),
-            )
-            .body(body),
-        )
-        .await?;
+        let request = match self.file_request(
+            Method::POST,
+            &format!("/upload/v1beta/{store}:uploadToFileSearchStore?uploadType=multipart"),
+        ) {
+            Ok(request) => request
+                .header(
+                    "Content-Type",
+                    format!("multipart/related; boundary={boundary}"),
+                )
+                .body(body),
+            Err(error) => {
+                self.finish_reservation(&reservation, false).await?;
+                return Err(error);
+            }
+        };
+        let call = self
+            .start_attempt(&reservation, "fileSearchUpload", request_id, 0)
+            .await?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                self.finish_attempt(&call, None, "failed").await?;
+                self.finish_reservation(&reservation, false).await?;
+                return Err(Error::Upstream);
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            self.finish_attempt(&call, Some(status), "failed").await?;
+            self.finish_reservation(&reservation, false).await?;
+            return Err(Error::Upstream);
+        }
+        self.finish_attempt(&call, Some(status), "success").await?;
+        self.finish_reservation(&reservation, true).await?;
+        let mut operation: Value = response.json().await.map_err(|_| Error::Upstream)?;
         for _ in 0..10 {
             if operation["done"] == true || operation.get("error").is_some() {
                 break;

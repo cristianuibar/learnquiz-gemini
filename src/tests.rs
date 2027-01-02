@@ -22,14 +22,73 @@ use tokio::sync::OnceCell;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
+#[test]
+fn bind_addr_defaults_to_loopback_and_accepts_an_override() {
+    assert_eq!(bind_addr(None).unwrap().to_string(), "127.0.0.1:8000");
+    assert_eq!(
+        bind_addr(Some("0.0.0.0:8000")).unwrap().to_string(),
+        "0.0.0.0:8000"
+    );
+    assert!(bind_addr(Some("not-an-address")).is_err());
+}
+
+#[tokio::test]
+async fn assets_revalidate_and_html_uses_the_build_version() {
+    let pool = pool().await;
+    let app = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool, None).unwrap(),
+        demo: false,
+    });
+    let name = format!("cache-test-{}.css", Uuid::new_v4());
+    let path = std::path::Path::new("public/assets").join(&name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "body{}").unwrap();
+    let asset = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/assets/{name}?v=old"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert_eq!(asset.headers()[header::CACHE_CONTROL], "no-cache");
+    std::fs::remove_file(path).unwrap();
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::get("/assets/definitely-missing.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()[header::CACHE_CONTROL], "no-cache");
+
+    let home = send(&app, "/", "", Value::Null).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let bytes = to_bytes(home.into_body(), 32_768).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        html.contains(&format!(r#"href="/assets/app.css?v={BUILD_ID}""#)),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(r#"src="/assets/app.js?v={BUILD_ID}""#)),
+        "{html}"
+    );
+}
+
 pub async fn pool() -> PgPool {
     static DATABASE: OnceCell<PgConnectOptions> = OnceCell::const_new();
     connect(&DATABASE).await
 }
 
-pub async fn budget_pool() -> PgPool {
-    static BUDGET: OnceCell<PgConnectOptions> = OnceCell::const_new();
-    connect(&BUDGET).await
+pub async fn isolated_pool() -> PgPool {
+    connect(&OnceCell::new()).await
 }
 
 async fn connect(database: &OnceCell<PgConnectOptions>) -> PgPool {
@@ -407,7 +466,13 @@ fn lessons() -> Value {
 fn candidate(reason: &str, text: String) -> Response {
     Json(json!({"candidates":[{"finishReason":reason,"content":{
         "role":"model","parts":[{"text":text}]
-    }}]}))
+    }}],"usageMetadata":{
+        "promptTokenCount":100,
+        "candidatesTokenCount":50,
+        "totalTokenCount":150,
+        "promptTokensDetails":[{"modality":"TEXT","tokenCount":100}],
+        "serviceTier":"standard"
+    }}))
     .into_response()
 }
 
@@ -851,7 +916,7 @@ async fn invalid_uploads_are_refused_before_sending_any_data() {
 }
 
 #[tokio::test]
-async fn failed_documents_charge_each_attempt_without_saving_a_path() {
+async fn failed_documents_reserve_only_billable_responses_without_saving_a_path() {
     let pool = pool().await;
     let bytes = photo(ImageFormat::Png);
     let exchanges = [
@@ -871,23 +936,28 @@ async fn failed_documents_charge_each_attempt_without_saving_a_path() {
     });
     let (guest, learner) = fresh_session(&app, &pool).await;
     let request = upload(&guest, bytes.clone());
-    for (request, expected, attempts) in [
-        (request, StatusCode::BAD_GATEWAY, 3),
-        (upload(&guest, bytes), StatusCode::UNPROCESSABLE_ENTITY, 4),
+    for (request, expected, attempts, spent) in [
+        (request, StatusCode::TOO_MANY_REQUESTS, 2, 0),
+        (
+            upload(&guest, bytes),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            4,
+            155,
+        ),
     ] {
         assert_eq!(
             app.clone().oneshot(request).await.unwrap().status(),
             expected
         );
         assert_eq!(calls.load(Ordering::SeqCst), attempts);
-        let spent: i64 = sqlx::query_scalar(
+        let reserved: Option<i64> = sqlx::query_scalar(
             "SELECT sum(reserved_micros)::bigint FROM gemini_spend WHERE scope = $1",
         )
         .bind(learner.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(spent, attempts as i64 * 7_000);
+        assert_eq!(reserved.unwrap_or(0), spent);
         page(send(&app, "/", &guest, Value::Null).await)
             .await
             .has_count("paths", 0);

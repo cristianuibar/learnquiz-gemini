@@ -164,13 +164,14 @@ async fn owner_gets_only_cited_answers_and_can_retry_removal_after_a_provider_fa
         StatusCode::NOT_FOUND.into_response(),
     ]);
     let (mut state, calls) = server(pool().await, true, responses).await;
-    state.gemini.user_limit = 51_000;
+    state.gemini.user_limit = 28_310;
+    let pool = state.pool.clone();
     let app = router(state);
     let (owner, id) = create(&app, true, true).await;
     page(send(&app, &format!("/paths/{id}"), &owner, Value::Null).await)
         .await
         .equals("fileIndexed", true);
-    let (other, _) = fresh_session(&app, &pool().await).await;
+    let (other, _) = fresh_session(&app, &pool).await;
     let ask = format!("/files/{id}/ask");
     let remove = format!("/files/{id}/remove");
     let question = json!({"position":1,"question":QUESTION});
@@ -209,6 +210,23 @@ async fn owner_gets_only_cited_answers_and_can_retry_removal_after_a_provider_fa
         StatusCode::NOT_FOUND
     );
     assert_private_path(&app, &owner, &other, &id, true).await;
+    let logged: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT operation, count(*) FROM gemini_model_calls
+         WHERE learner_id = (SELECT learner_id FROM learning_paths WHERE id = $1)
+           AND operation IN ('fileSearchStore', 'fileSearchUpload')
+         GROUP BY operation ORDER BY operation",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        logged,
+        vec![
+            ("fileSearchStore".into(), 1),
+            ("fileSearchUpload".into(), 1)
+        ]
+    );
     assert_eq!(
         &calls.lock().unwrap()[5..],
         [
@@ -226,10 +244,16 @@ async fn insufficient_index_budget_stops_before_creating_a_store() {
     let (mut state, calls) = server(
         pool().await,
         true,
-        vec![path_response(), candidate("STOP", PASSAGE.into())],
+        vec![
+            path_response(),
+            Json(json!({"candidates":[{"finishReason":"STOP","content":{
+                "role":"model","parts":[{"text":PASSAGE}]
+            }}]}))
+            .into_response(),
+        ],
     )
     .await;
-    state.gemini.user_limit = 26_999;
+    state.gemini.user_limit = 20_154;
     create(&router(state), true, false).await;
     assert_eq!(*calls.lock().unwrap(), ["POST /", "POST /"]);
 }

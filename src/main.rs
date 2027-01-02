@@ -19,16 +19,24 @@ use laravel::inertia::{Config, Inertia};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
-use std::io;
-use std::sync::Arc;
+use std::{io, net::SocketAddr, sync::Arc};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+const BUILD_ID: &str = env!("LEARNQUIZ_BUILD_ID");
 
 #[derive(Clone)]
 struct App {
     pool: PgPool,
     gemini: Gemini,
     demo: bool,
+}
+
+fn bind_addr(configured: Option<&str>) -> anyhow::Result<SocketAddr> {
+    let value = configured.unwrap_or("127.0.0.1:8000");
+    value.parse().map_err(|error| {
+        anyhow::anyhow!("invalid BIND_ADDR `{value}`: {error}; expected an IP address and port")
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -64,8 +72,13 @@ async fn manage_account(command: &str, email: &str) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn serve() -> anyhow::Result<()> {
+    let configured = match std::env::var("BIND_ADDR") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(anyhow::anyhow!("invalid BIND_ADDR: {error}")),
+    };
+    let listener = tokio::net::TcpListener::bind(bind_addr(configured.as_deref())?).await?;
     let url = std::env::var("DATABASE_URL")?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8000").await?;
     let app = if demo::enabled() {
         demo::local(&url).await?
     } else {
@@ -88,7 +101,11 @@ async fn serve() -> anyhow::Result<()> {
 
 fn router(app: App) -> Router {
     let config = Config::new().root_view(|view: &inertia::View<'_>| {
-        format!(include_str!("../resources/app.html"), view.body)
+        format!(
+            include_str!("../resources/app.html"),
+            body = view.body,
+            version = BUILD_ID
+        )
     });
     Router::new()
         .route("/", get(home))
@@ -109,7 +126,11 @@ fn router(app: App) -> Router {
         .layer(inertia::axum::InertiaLayer::new(config))
         .nest_service(
             "/assets",
-            tower_http::services::ServeDir::new("public/assets"),
+            tower_http::set_header::SetResponseHeader::overriding(
+                tower_http::services::ServeDir::new("public/assets"),
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            ),
         )
         .with_state(app)
 }

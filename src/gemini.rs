@@ -3,19 +3,23 @@ pub mod grade;
 pub mod quiz;
 mod speech;
 
-use std::{env, time::Duration};
+use std::{
+    env,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::Context;
 use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 const ENDPOINT: &str =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
 const ATTEMPT_MICROS: i64 = 2_000;
 const DOCUMENT_ATTEMPT_MICROS: i64 = 7_000;
+const MAX_QUOTA_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 pub enum Source {
     Topic(String),
@@ -51,6 +55,16 @@ pub struct LearningPath {
 pub struct Lesson {
     pub title: String,
     pub objective: String,
+}
+
+pub(crate) struct SpendReservation {
+    id: Uuid,
+    learner: Uuid,
+    micros: i64,
+}
+
+struct CallAttempt {
+    id: Uuid,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,13 +171,13 @@ impl Gemini {
         self.key.is_some()
     }
 
-    async fn record_spend(
+    async fn add_spend(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         learner: Uuid,
         micros: i64,
         enforce_limits: bool,
     ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
         for (scope, limit) in [
             ("global".to_owned(), self.global_limit),
             (learner.to_string(), self.user_limit),
@@ -178,14 +192,164 @@ impl Gemini {
             .bind(scope)
             .bind(micros)
             .bind(if enforce_limits { limit } else { i64::MAX })
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|_| Error::Unavailable)?;
             if result.rows_affected() == 0 {
                 return Err(Error::Budget);
             }
         }
+        Ok(())
+    }
+
+    async fn reserve_spend(&self, learner: Uuid, micros: i64) -> Result<SpendReservation, Error> {
+        let id = Uuid::new_v4();
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+        sqlx::query(
+            "INSERT INTO gemini_reservations (id, learner_id, utc_day, micros)
+             VALUES ($1, $2, (now() AT TIME ZONE 'UTC')::date, $3)",
+        )
+        .bind(id)
+        .bind(learner)
+        .bind(micros)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        self.add_spend(&mut tx, learner, micros, true).await?;
+        tx.commit().await.map_err(|_| Error::Unavailable)?;
+        Ok(SpendReservation {
+            id,
+            learner,
+            micros,
+        })
+    }
+
+    async fn start_attempt(
+        &self,
+        reservation: &SpendReservation,
+        operation: &str,
+        request_id: Uuid,
+        attempt: i16,
+    ) -> Result<CallAttempt, Error> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO gemini_model_calls (id, reservation_id, request_id, learner_id, operation, attempt)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(reservation.id)
+        .bind(request_id)
+        .bind(reservation.learner)
+        .bind(operation)
+        .bind(attempt)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        Ok(CallAttempt { id })
+    }
+
+    async fn finish_attempt(
+        &self,
+        attempt: &CallAttempt,
+        status: Option<StatusCode>,
+        outcome: &'static str,
+    ) -> Result<(), Error> {
+        let updated = sqlx::query(
+            "UPDATE gemini_model_calls SET status = $2, outcome = $3
+             WHERE id = $1 AND outcome = 'inflight'",
+        )
+        .bind(attempt.id)
+        .bind(status.map(|status| status.as_u16() as i16))
+        .bind(outcome)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish_reservation(
+        &self,
+        reservation: &SpendReservation,
+        billable: bool,
+    ) -> Result<(), Error> {
+        if billable {
+            return self.bill_reservation(reservation, reservation.micros).await;
+        }
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+        let updated = sqlx::query(
+            "UPDATE gemini_reservations SET state = 'released'
+             WHERE id = $1 AND state = 'open'",
+        )
+        .bind(reservation.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Unavailable);
+        }
+        let released = sqlx::query(
+            "UPDATE gemini_spend s
+             SET reserved_micros = s.reserved_micros - r.micros
+             FROM gemini_reservations r
+             WHERE r.id = $1 AND s.utc_day = r.utc_day
+               AND s.scope IN ('global', r.learner_id::text)",
+        )
+        .bind(reservation.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if released.rows_affected() != 2 {
+            return Err(Error::Unavailable);
+        }
         tx.commit().await.map_err(|_| Error::Unavailable)
+    }
+
+    async fn bill_reservation(
+        &self,
+        reservation: &SpendReservation,
+        micros: i64,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+        let updated = sqlx::query(
+            "UPDATE gemini_reservations SET state = 'billable', micros = $2
+             WHERE id = $1 AND state = 'open'",
+        )
+        .bind(reservation.id)
+        .bind(micros)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Unavailable);
+        }
+        let delta = micros - reservation.micros;
+        let settled = sqlx::query(
+            "UPDATE gemini_spend s
+             SET reserved_micros = s.reserved_micros + $2::bigint
+             FROM gemini_reservations r
+             WHERE r.id = $1 AND s.utc_day = r.utc_day
+               AND s.scope IN ('global', r.learner_id::text)",
+        )
+        .bind(reservation.id)
+        .bind(delta)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if settled.rows_affected() != 2 {
+            return Err(Error::Unavailable);
+        }
+        tx.commit().await.map_err(|_| Error::Unavailable)
+    }
+
+    async fn retry_pause(&self, attempt: i16, required: Duration) {
+        let backoff = self.backoff * (1_u32 << u32::try_from(attempt).unwrap_or(0));
+        let delay = backoff.max(required);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     pub async fn generate(&self, learner: Uuid, source: &Source) -> Result<LearningPath, Error> {
@@ -241,14 +405,35 @@ impl Gemini {
             schema["properties"]["lessons"]["minItems"] = json!(0);
             schema["required"] = json!(["topic", "lessons"]);
         }
-        let candidate = self.request(learner, body, micros).await?;
+        let candidate = self.request_text(learner, body, micros).await?;
         parse_path(candidate_text(&candidate)?, topic)
     }
 
     async fn request(&self, learner: Uuid, body: Value, micros: i64) -> Result<Value, Error> {
+        self.request_with_cost(learner, body, micros, |_| None::<i64>)
+            .await
+    }
+
+    async fn request_text(&self, learner: Uuid, body: Value, micros: i64) -> Result<Value, Error> {
+        self.request_with_cost(learner, body, micros, text_generation_cost)
+            .await
+    }
+
+    async fn request_with_cost(
+        &self,
+        learner: Uuid,
+        body: Value,
+        micros: i64,
+        cost: impl Fn(&Value) -> Option<i64>,
+    ) -> Result<Value, Error> {
         let key = self.key.as_ref().ok_or(Error::Unavailable)?;
-        for attempt in 0..3 {
-            self.record_spend(learner, micros, true).await?;
+        let request_id = Uuid::new_v4();
+        let mut quota_retried = false;
+        for attempt in 0..3_i16 {
+            let reservation = self.reserve_spend(learner, micros).await?;
+            let call = self
+                .start_attempt(&reservation, "generateContent", request_id, attempt)
+                .await?;
             match self
                 .client
                 .post(&self.endpoint)
@@ -258,29 +443,118 @@ impl Gemini {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
-                    let mut result: Value = response.json().await.map_err(|_| Error::Upstream)?;
+                    let status = response.status();
+                    let result = response.json().await;
+                    self.finish_attempt(&call, Some(status), "success").await?;
+                    if let Some(micros) = result.as_ref().ok().and_then(&cost) {
+                        self.bill_reservation(&reservation, micros).await?;
+                    } else {
+                        self.finish_reservation(&reservation, true).await?;
+                    }
+                    let mut result: Value = result.map_err(|_| Error::Upstream)?;
                     return result
                         .get_mut("candidates")
                         .and_then(|candidates| candidates.get_mut(0))
                         .map(Value::take)
                         .ok_or(Error::Upstream);
                 }
-                Ok(response)
-                    if response.status() == StatusCode::TOO_MANY_REQUESTS && attempt == 2 =>
-                {
-                    return Err(Error::Quota);
+                Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    let retry_delay = quota_retry_delay(response).await;
+                    self.finish_attempt(&call, Some(StatusCode::TOO_MANY_REQUESTS), "failed")
+                        .await?;
+                    self.finish_reservation(&reservation, false).await?;
+                    let Some(retry_delay) = retry_delay else {
+                        return Err(Error::Quota);
+                    };
+                    if quota_retried || attempt == 2 || retry_delay > MAX_QUOTA_RETRY_DELAY {
+                        return Err(Error::Quota);
+                    }
+                    quota_retried = true;
+                    self.retry_pause(attempt, retry_delay).await;
                 }
-                Ok(response)
-                    if response.status() == StatusCode::TOO_MANY_REQUESTS
-                        || response.status().is_server_error() => {}
-                Err(error) if error.is_timeout() || error.is_connect() => {}
-                _ => return Err(Error::Upstream),
-            }
-            if attempt < 2 && !self.backoff.is_zero() {
-                tokio::time::sleep(self.backoff * (1 << attempt)).await;
+                Ok(response) if response.status().is_server_error() => {
+                    let status = response.status();
+                    self.finish_attempt(&call, Some(status), "failed").await?;
+                    self.finish_reservation(&reservation, false).await?;
+                    if attempt == 2 {
+                        return Err(Error::Upstream);
+                    }
+                    self.retry_pause(attempt, Duration::ZERO).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    self.finish_attempt(&call, Some(status), "failed").await?;
+                    self.finish_reservation(&reservation, false).await?;
+                    return Err(Error::Upstream);
+                }
+                Err(error) => {
+                    self.finish_attempt(&call, None, "failed").await?;
+                    self.finish_reservation(&reservation, false).await?;
+                    if !(error.is_timeout() || error.is_connect()) || attempt == 2 {
+                        return Err(Error::Upstream);
+                    }
+                    self.retry_pause(attempt, Duration::ZERO).await;
+                }
             }
         }
         Err(Error::Upstream)
+    }
+}
+
+pub(crate) fn text_generation_cost(response: &Value) -> Option<i64> {
+    let usage = response.get("usageMetadata")?;
+    let input = usage["promptTokenCount"].as_i64()?
+        + usage["toolUsePromptTokenCount"].as_i64().unwrap_or(0);
+    let output =
+        usage["candidatesTokenCount"].as_i64()? + usage["thoughtsTokenCount"].as_i64().unwrap_or(0);
+    Some((input * 3 + 9) / 10 + (output * 5 + 1) / 2)
+}
+
+fn retry_after_delay(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(
+        at.duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
+}
+
+fn retry_info_delay(value: &str) -> Option<Duration> {
+    let seconds = value.strip_suffix('s')?.parse::<f64>().ok()?;
+    if seconds.is_finite() && seconds >= 0.0 {
+        Duration::try_from_secs_f64(seconds).ok()
+    } else {
+        None
+    }
+}
+
+async fn quota_retry_delay(response: reqwest::Response) -> Option<Duration> {
+    let header_delay = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(retry_after_delay);
+    let body_delay = response
+        .text()
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|body| {
+            body["error"]["details"]
+                .as_array()?
+                .iter()
+                .filter_map(|detail| detail["retryDelay"].as_str())
+                .filter_map(retry_info_delay)
+                .max()
+        });
+    match (header_delay, body_delay) {
+        (Some(header), Some(body)) => Some(header.max(body)),
+        (Some(header), None) => Some(header),
+        (None, Some(body)) => Some(body),
+        (None, None) => None,
     }
 }
 
@@ -306,51 +580,244 @@ fn candidate_part(candidate: &Value) -> Result<&Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{budget_pool, mock_gemini, valid_path};
-    use axum::response::IntoResponse;
+    use crate::tests::{isolated_pool, mock_gemini, valid_path};
+    use axum::{Json, http::header, response::IntoResponse};
     use std::sync::atomic::Ordering;
 
     #[tokio::test]
-    async fn retries_and_concurrent_generations_enforce_both_limits() {
-        let (mut gemini, calls) = mock_gemini(
-            &budget_pool().await,
-            vec![
-                StatusCode::TOO_MANY_REQUESTS.into_response(),
-                StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                valid_path(),
-                valid_path(),
-            ],
-        )
-        .await;
-        gemini.global_limit = 4_000;
-        gemini.user_limit = 6_000;
-        let first = Uuid::new_v4();
+    async fn budget_refusals_precede_provider_calls_and_concurrent_generations_enforce_both_limits()
+    {
+        let pool = isolated_pool().await;
+        let (mut gemini, calls) = mock_gemini(&pool, vec![valid_path(), valid_path()]).await;
+        gemini.user_limit = 1_999;
+        let learner = Uuid::new_v4();
         assert_eq!(
             gemini
-                .generate(first, &Source::Topic("Gravity".into()))
+                .generate(learner, &Source::Topic("Gravity".into()))
                 .await
                 .unwrap_err(),
             Error::Budget
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        gemini.global_limit = 8_000;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let logged: i64 = sqlx::query_scalar("SELECT count(*) FROM gemini_model_calls")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(logged, 0);
+
         gemini.user_limit = 2_000;
+        let topic = Source::Topic("Gravity".into());
+        let pair = tokio::join!(
+            gemini.generate(learner, &topic),
+            gemini.generate(learner, &topic)
+        );
+        assert!(
+            matches!(
+                pair,
+                (Ok(_), Err(Error::Budget)) | (Err(Error::Budget), Ok(_))
+            ),
+            "{pair:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        sqlx::query("DELETE FROM gemini_spend")
+            .execute(&pool)
+            .await
+            .unwrap();
+        gemini.user_limit = i64::MAX;
+        gemini.global_limit = 3_999;
+        let topic = Source::Topic("Gravity".into());
+        let pair = tokio::join!(
+            gemini.generate(Uuid::new_v4(), &topic),
+            gemini.generate(Uuid::new_v4(), &topic)
+        );
+        assert!(
+            matches!(
+                pair,
+                (Ok(_), Err(Error::Budget)) | (Err(Error::Budget), Ok(_))
+            ),
+            "{pair:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn quota_without_a_retry_delay_fails_fast_and_releases_the_reservation() {
+        let pool = isolated_pool().await;
+        let (gemini, calls) =
+            mock_gemini(&pool, vec![StatusCode::TOO_MANY_REQUESTS.into_response()]).await;
         let learner = Uuid::new_v4();
-        for (first, second) in [(learner, learner), (Uuid::new_v4(), Uuid::new_v4())] {
-            let topic = Source::Topic("Gravity".into());
-            let pair = tokio::join!(
-                gemini.generate(first, &topic),
-                gemini.generate(second, &topic)
-            );
-            assert!(
-                matches!(
-                    pair,
-                    (Ok(_), Err(Error::Budget)) | (Err(Error::Budget), Ok(_))
-                ),
-                "{pair:?}"
-            );
+        assert_eq!(
+            gemini
+                .generate(learner, &Source::Topic("Gravity".into()))
+                .await
+                .unwrap_err(),
+            Error::Quota
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for scope in [learner.to_string(), "global".into()] {
+            let reserved: Option<i64> =
+                sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend WHERE scope = $1")
+                    .bind(scope)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(reserved.unwrap_or(0), 0);
+        }
+        let logged: Vec<(i16, Option<i16>, String)> = sqlx::query_as(
+            "SELECT attempt, status, outcome
+             FROM gemini_model_calls WHERE learner_id = $1 ORDER BY created_at, attempt",
+        )
+        .bind(learner)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(logged, vec![(0, Some(429), "failed".into())]);
+    }
+
+    #[tokio::test]
+    async fn repeated_delayed_quota_errors_retry_only_once_and_release_both_scopes() {
+        let pool = isolated_pool().await;
+        let limited =
+            || (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "0")]).into_response();
+        let (gemini, calls) = mock_gemini(&pool, vec![limited(), limited()]).await;
+        let learner = Uuid::new_v4();
+        assert_eq!(
+            gemini
+                .generate(learner, &Source::Topic("Gravity".into()))
+                .await
+                .unwrap_err(),
+            Error::Quota
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for scope in [learner.to_string(), "global".into()] {
+            let reserved: Option<i64> =
+                sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend WHERE scope = $1")
+                    .bind(scope)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(reserved.unwrap_or(0), 0);
+        }
+        let logged: Vec<(i16, Option<i16>, String)> = sqlx::query_as(
+            "SELECT attempt, status, outcome
+             FROM gemini_model_calls WHERE learner_id = $1 ORDER BY attempt",
+        )
+        .bind(learner)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            logged,
+            vec![
+                (0, Some(429), "failed".into()),
+                (1, Some(429), "failed".into())
+            ]
+        );
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM gemini_reservations WHERE learner_id = $1")
+                .bind(learner)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(states, vec!["released".to_string(), "released".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn excessive_quota_retry_delay_fails_fast_instead_of_waiting() {
+        let pool = isolated_pool().await;
+        let (gemini, calls) = mock_gemini(
+            &pool,
+            vec![
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, "3600")],
+                )
+                    .into_response(),
+            ],
+        )
+        .await;
+        let learner = Uuid::new_v4();
+        assert_eq!(
+            gemini
+                .generate(learner, &Source::Topic("Gravity".into()))
+                .await
+                .unwrap_err(),
+            Error::Quota
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for scope in [learner.to_string(), "global".into()] {
+            let reserved: Option<i64> =
+                sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend WHERE scope = $1")
+                    .bind(scope)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(reserved.unwrap_or(0), 0);
+        }
+        let logged: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM gemini_model_calls WHERE learner_id = $1")
+                .bind(learner)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(logged, 1);
+    }
+
+    #[tokio::test]
+    async fn one_delayed_quota_retry_reserves_only_the_successful_call() {
+        let pool = isolated_pool().await;
+        let responses = vec![
+            (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "0")]).into_response(),
+            valid_path(),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":{"details":[{"retryDelay":"0s"}]}})),
+            )
+                .into_response(),
+            valid_path(),
+        ];
+        let (gemini, calls) = mock_gemini(&pool, responses).await;
+        let learners = [Uuid::new_v4(), Uuid::new_v4()];
+        for learner in learners {
+            gemini
+                .generate(learner, &Source::Topic("Gravity".into()))
+                .await
+                .unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        for learner in learners {
+            let reserved: i64 =
+                sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend WHERE scope = $1")
+                    .bind(learner.to_string())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(reserved, 155);
+            let logged: Vec<(i16, Option<i16>, String)> = sqlx::query_as(
+                "SELECT attempt, status, outcome
+                 FROM gemini_model_calls WHERE learner_id = $1 ORDER BY attempt",
+            )
+            .bind(learner)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                logged,
+                vec![
+                    (0, Some(429), "failed".into()),
+                    (1, Some(200), "success".into())
+                ]
+            );
+            let requests: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT request_id) FROM gemini_model_calls WHERE learner_id = $1",
+            )
+            .bind(learner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(requests, 1);
+        }
     }
 
     #[tokio::test]

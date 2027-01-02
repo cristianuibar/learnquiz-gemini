@@ -2574,6 +2574,7 @@ dependencies = [
  "bcrypt",
  "cookie",
  "email_address 0.3.1",
+ "httpdate",
  "image",
  "inertia-laravel-rust",
  "laravel-rust",

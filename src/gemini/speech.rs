@@ -34,21 +34,37 @@ impl Gemini {
                 "speechConfig": {"voiceConfig":{"voice":"Kore"}}
             }
         });
-        self.record_spend(learner, SPEECH_MICROS, true).await?;
-        let mut response = self
+        let reservation = self.reserve_spend(learner, SPEECH_MICROS).await?;
+        let request_id = Uuid::new_v4();
+        let call = self
+            .start_attempt(&reservation, "speech", request_id, 0)
+            .await?;
+        let mut response = match self
             .client
             .post(endpoint)
             .header("x-goog-api-key", key.clone())
             .json(&body)
             .send()
             .await
-            .map_err(|_| Error::Upstream)?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(Error::Quota);
-        }
-        if !response.status().is_success() {
+        {
+            Ok(response) => response,
+            Err(_) => {
+                self.finish_attempt(&call, None, "failed").await?;
+                self.finish_reservation(&reservation, false).await?;
+                return Err(Error::Upstream);
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            self.finish_attempt(&call, Some(status), "failed").await?;
+            self.finish_reservation(&reservation, false).await?;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(Error::Quota);
+            }
             return Err(Error::Upstream);
         }
+        self.finish_attempt(&call, Some(status), "success").await?;
+        self.finish_reservation(&reservation, true).await?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Upstream)? {
             if bytes.len() + chunk.len() > MAX_WAV.div_ceil(3) * 4 + 16_384 {

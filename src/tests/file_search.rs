@@ -158,6 +158,7 @@ async fn owner_gets_only_cited_answers_and_can_retry_removal_after_a_provider_fa
     ]);
     let (mut state, calls) = server(pool().await, true, responses).await;
     state.gemini.user_limit = 51_000;
+    let pool = state.pool.clone();
     let app = router(state);
     let (owner, id) = create(&app, true, true).await;
     page(send(&app, &format!("/paths/{id}"), &owner, Value::Null).await)
@@ -202,6 +203,23 @@ async fn owner_gets_only_cited_answers_and_can_retry_removal_after_a_provider_fa
         StatusCode::NOT_FOUND
     );
     assert_private_path(&app, &owner, &other, &id, true).await;
+    let logged: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT operation, count(*) FROM gemini_model_calls
+         WHERE learner_id = (SELECT learner_id FROM learning_paths WHERE id = $1)
+           AND operation IN ('fileSearchStore', 'fileSearchUpload')
+         GROUP BY operation ORDER BY operation",
+    )
+    .bind(Uuid::parse_str(&id).unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        logged,
+        vec![
+            ("fileSearchStore".into(), 1),
+            ("fileSearchUpload".into(), 1)
+        ]
+    );
     assert_eq!(
         &calls.lock().unwrap()[5..],
         [

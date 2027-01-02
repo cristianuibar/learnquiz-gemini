@@ -13,6 +13,7 @@ base64 = "0.22"
 bcrypt = "0.19"
 cookie = "0.18"
 email_address = { version = "0.3", default-features = false }
+httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 inertia = { package = "inertia-laravel-rust", version = "0.1.2", default-features = false, features = ["axum"] }
 laravel = { package = "laravel-rust", version = "0.7.0", default-features = false, features = ["database-postgres", "inertia"] }

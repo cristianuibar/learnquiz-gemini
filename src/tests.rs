@@ -27,9 +27,8 @@ pub async fn pool() -> PgPool {
     connect(&DATABASE).await
 }
 
-pub async fn budget_pool() -> PgPool {
-    static BUDGET: OnceCell<PgConnectOptions> = OnceCell::const_new();
-    connect(&BUDGET).await
+pub async fn isolated_pool() -> PgPool {
+    connect(&OnceCell::new()).await
 }
 
 async fn connect(database: &OnceCell<PgConnectOptions>) -> PgPool {
@@ -637,7 +636,7 @@ async fn invalid_uploads_are_refused_before_sending_any_data() {
 }
 
 #[tokio::test]
-async fn failed_documents_charge_each_attempt_without_saving_a_path() {
+async fn failed_documents_reserve_only_billable_responses_without_saving_a_path() {
     let pool = pool().await;
     let bytes = photo(ImageFormat::Png);
     let exchanges = [
@@ -661,23 +660,28 @@ async fn failed_documents_charge_each_attempt_without_saving_a_path() {
         .ok()
         .unwrap()
         .id;
-    for (request, expected, attempts) in [
-        (request, StatusCode::BAD_GATEWAY, 3),
-        (upload(&guest, bytes), StatusCode::UNPROCESSABLE_ENTITY, 4),
+    for (request, expected, attempts, spent) in [
+        (request, StatusCode::TOO_MANY_REQUESTS, 2, 0),
+        (
+            upload(&guest, bytes),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            4,
+            7_000,
+        ),
     ] {
         assert_eq!(
             app.clone().oneshot(request).await.unwrap().status(),
             expected
         );
         assert_eq!(calls.load(Ordering::SeqCst), attempts);
-        let spent: i64 = sqlx::query_scalar(
+        let reserved: Option<i64> = sqlx::query_scalar(
             "SELECT sum(reserved_micros)::bigint FROM gemini_spend WHERE scope = $1",
         )
         .bind(learner.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(spent, attempts as i64 * 7_000);
+        assert_eq!(reserved.unwrap_or(0), spent);
         page(send(&app, "/", &guest, Value::Null).await)
             .await
             .has_count("paths", 0);

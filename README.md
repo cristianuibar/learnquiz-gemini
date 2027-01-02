@@ -73,7 +73,9 @@ The server reserves estimated costs against **both** limits in PostgreSQL before
 
 A topic or quiz draft reserves $0.002, a document $0.007 and grading $0.003. Each verification reserves $0.073 including five Search queries. A two-question quiz with both answers graded therefore reserves $0.154 before retries. Optional transcription, indexing, file Q&A and speech reserve $0.016, $0.004, $0.008 and $0.011 respectively.
 
-Failed attempts keep their reservations. Text and document generation can retry twice. A new guest gets a fresh individual allowance while the global limit still applies. Extra reported searches can push the ledger over budget, and query counts and [provider prices](https://ai.google.dev/gemini-api/docs/pricing) can differ from estimates. These limits cannot guarantee a maximum Google bill.
+Attempts that fail before a billable response, including a quota refusal, server error or connection/timeout before response headers, release their reservations. A successful HTTP response keeps its reservation even when its content is unusable, because generation may be billable. If the server stops while an attempt is in flight, that reservation remains as a conservative upper bound because the provider outcome is unknown. Each paid model attempt is recorded in `gemini_model_calls` with its operation, attempt number, HTTP status and outcome, linked to the estimate and reservation state in `gemini_reservations`; neither table stores prompts, answers or documents.
+
+A 429 is retried at most once, only when Google supplies `Retry-After` or `retryDelay`, after waiting at least that long. A requested delay over 30 seconds fails fast instead of retrying. Other transient server errors, timeouts and connection failures can retry twice. A new guest gets a fresh individual allowance while the global limit still applies. Extra reported searches can push the ledger over budget, and query counts and [provider prices](https://ai.google.dev/gemini-api/docs/pricing) can differ from estimates. These limits cannot guarantee a maximum Google bill.
 
 ## Privacy and limitations
 

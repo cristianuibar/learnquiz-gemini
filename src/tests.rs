@@ -204,7 +204,13 @@ fn lessons() -> Value {
 fn candidate(reason: &str, text: String) -> Response {
     Json(json!({"candidates":[{"finishReason":reason,"content":{
         "role":"model","parts":[{"text":text}]
-    }}]}))
+    }}],"usageMetadata":{
+        "promptTokenCount":100,
+        "candidatesTokenCount":50,
+        "totalTokenCount":150,
+        "promptTokensDetails":[{"modality":"TEXT","tokenCount":100}],
+        "serviceTier":"standard"
+    }}))
     .into_response()
 }
 
@@ -666,7 +672,7 @@ async fn failed_documents_reserve_only_billable_responses_without_saving_a_path(
             upload(&guest, bytes),
             StatusCode::UNPROCESSABLE_ENTITY,
             4,
-            7_000,
+            155,
         ),
     ] {
         assert_eq!(

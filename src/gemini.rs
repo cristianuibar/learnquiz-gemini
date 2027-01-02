@@ -405,12 +405,17 @@ impl Gemini {
             schema["properties"]["lessons"]["minItems"] = json!(0);
             schema["required"] = json!(["topic", "lessons"]);
         }
-        let candidate = self.request(learner, body, micros).await?;
+        let candidate = self.request_text(learner, body, micros).await?;
         parse_path(candidate_text(&candidate)?, topic)
     }
 
     async fn request(&self, learner: Uuid, body: Value, micros: i64) -> Result<Value, Error> {
         self.request_with_cost(learner, body, micros, |_| None::<i64>)
+            .await
+    }
+
+    async fn request_text(&self, learner: Uuid, body: Value, micros: i64) -> Result<Value, Error> {
+        self.request_with_cost(learner, body, micros, text_generation_cost)
             .await
     }
 
@@ -494,6 +499,15 @@ impl Gemini {
         }
         Err(Error::Upstream)
     }
+}
+
+pub(crate) fn text_generation_cost(response: &Value) -> Option<i64> {
+    let usage = response.get("usageMetadata")?;
+    let input = usage["promptTokenCount"].as_i64()?
+        + usage["toolUsePromptTokenCount"].as_i64().unwrap_or(0);
+    let output =
+        usage["candidatesTokenCount"].as_i64()? + usage["thoughtsTokenCount"].as_i64().unwrap_or(0);
+    Some((input * 3 + 9) / 10 + (output * 5 + 1) / 2)
 }
 
 fn retry_after_delay(value: &str) -> Option<Duration> {
@@ -779,7 +793,7 @@ mod tests {
                     .fetch_one(&pool)
                     .await
                     .unwrap();
-            assert_eq!(reserved, 2_000);
+            assert_eq!(reserved, 155);
             let logged: Vec<(i16, Option<i16>, String)> = sqlx::query_as(
                 "SELECT attempt, status, outcome
                  FROM gemini_model_calls WHERE learner_id = $1 ORDER BY attempt",

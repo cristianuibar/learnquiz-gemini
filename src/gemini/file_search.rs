@@ -33,7 +33,7 @@ impl Gemini {
             "contents":[{"role":"user","parts":[{"inlineData":{"mimeType":mime_type,"data":data}}]}],
             "generationConfig":{"maxOutputTokens":4096,"thinkingConfig":{"thinkingLevel":"MINIMAL"}}
         });
-        let candidate = self.request(learner, body, TRANSCRIBE_MICROS).await?;
+        let candidate = self.request_text(learner, body, TRANSCRIBE_MICROS).await?;
         let text = candidate_text(&candidate)?.trim();
         if text.is_empty() || text.len() > MAX_TRANSCRIPT {
             return Err(Error::Unreadable);

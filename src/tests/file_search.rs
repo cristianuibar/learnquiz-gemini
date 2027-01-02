@@ -157,7 +157,7 @@ async fn owner_gets_only_cited_answers_and_can_retry_removal_after_a_provider_fa
         StatusCode::NOT_FOUND.into_response(),
     ]);
     let (mut state, calls) = server(pool().await, true, responses).await;
-    state.gemini.user_limit = 51_000;
+    state.gemini.user_limit = 28_310;
     let pool = state.pool.clone();
     let app = router(state);
     let (owner, id) = create(&app, true, true).await;
@@ -237,10 +237,16 @@ async fn insufficient_index_budget_stops_before_creating_a_store() {
     let (mut state, calls) = server(
         pool().await,
         true,
-        vec![path_response(), candidate("STOP", PASSAGE.into())],
+        vec![
+            path_response(),
+            Json(json!({"candidates":[{"finishReason":"STOP","content":{
+                "role":"model","parts":[{"text":PASSAGE}]
+            }}]}))
+            .into_response(),
+        ],
     )
     .await;
-    state.gemini.user_limit = 26_999;
+    state.gemini.user_limit = 20_154;
     create(&router(state), true, false).await;
     assert_eq!(*calls.lock().unwrap(), ["POST /", "POST /"]);
 }

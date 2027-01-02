@@ -237,6 +237,22 @@ async fn live_visits_and_removed_signup_do_not_create_accounts_or_sessions() {
 const TEST_PASSWORD: &str = "testing-only";
 static LOGIN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[test]
+fn read_password_rejects_embedded_line_breaks() {
+    assert_eq!(
+        auth::read_password(&b"testing-only\n"[..]).unwrap(),
+        (TEST_PASSWORD.to_owned(), false)
+    );
+    for input in ["testing\n-only\n", "testing\r-only\r\n", "testing-only\n\n"] {
+        assert_eq!(
+            auth::read_password(input.as_bytes())
+                .unwrap_err()
+                .to_string(),
+            "Password must not contain line breaks."
+        );
+    }
+}
+
 async fn invited_session(app: &Router, pool: &PgPool, email: &str) -> String {
     auth::create_user(pool, email, TEST_PASSWORD).await.unwrap();
     let _guard = LOGIN_TEST_LOCK.lock().await;

@@ -232,6 +232,10 @@ pub fn read_password(mut input: impl Read) -> anyhow::Result<(String, bool)> {
             password.pop();
         }
     }
+    anyhow::ensure!(
+        !password.contains(['\r', '\n']),
+        "Password must not contain line breaks."
+    );
     if password.is_empty() {
         let random = [*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()].concat();
         return Ok((URL_SAFE_NO_PAD.encode(random), true));

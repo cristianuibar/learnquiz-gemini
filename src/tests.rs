@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::ImageFormat;
 use laravel::inertia::AssertablePage;
 use serde_json::Value;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{
     collections::VecDeque,
     sync::{
@@ -42,6 +42,23 @@ async fn health_returns_503_when_database_pool_is_closed() {
     let pool = pool().await;
     pool.close().await;
     assert_health(pool, StatusCode::SERVICE_UNAVAILABLE, "db_unavailable").await;
+}
+
+#[tokio::test]
+async fn health_returns_503_when_database_check_times_out() {
+    let options = pool().await.connect_options();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.as_ref().clone())
+        .await
+        .unwrap();
+    let _connection = pool.acquire().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        assert_health(pool, StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
+    )
+    .await
+    .expect("health check did not time out while waiting for a connection");
 }
 
 async fn assert_health(pool: PgPool, status: StatusCode, body_status: &str) {

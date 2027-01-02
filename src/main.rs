@@ -109,10 +109,14 @@ fn router(app: App) -> Router {
 }
 
 async fn health(State(app): State<App>) -> impl IntoResponse {
-    let (code, status) = if sqlx::query("SELECT 1").execute(&app.pool).await.is_ok() {
-        (StatusCode::OK, "ok")
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")
+    let check = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query("SELECT 1").execute(&app.pool),
+    )
+    .await;
+    let (code, status) = match check {
+        Ok(Ok(_)) => (StatusCode::OK, "ok"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
     };
     (
         code,

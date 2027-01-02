@@ -48,16 +48,23 @@ pub async fn index(app: &App, learner: Uuid, path: Uuid, source: Source) -> bool
     }
     let attempt = async {
         let text = app.gemini.transcript(learner, source).await.ok()?;
-        let store = app.gemini.create_store(learner).await.ok()?;
-        sqlx::query_scalar::<_, Uuid>(
+        let (store, reservation, request_id) = app.gemini.create_store(learner).await.ok()?;
+        let stored = sqlx::query_scalar::<_, Uuid>(
             "UPDATE file_indexes SET store = $2 WHERE path_id = $1 RETURNING path_id",
         )
         .bind(path)
         .bind(&store)
         .fetch_one(&app.pool)
         .await
-        .ok()?;
-        app.gemini.upload_transcript(&store, &text).await.ok()?;
+        .ok();
+        if stored.is_none() {
+            let _ = app.gemini.finish_reservation(&reservation, false).await;
+            return None;
+        }
+        app.gemini
+            .upload_transcript(&store, &text, reservation, request_id)
+            .await
+            .ok()?;
         sqlx::query_scalar::<_, Uuid>(
             "UPDATE file_indexes SET ready = true, expires_at = now() + interval '7 days'
              WHERE path_id = $1 AND expires_at > now() RETURNING path_id",

@@ -331,19 +331,19 @@ async fn only_verified_answers_are_saved_and_invalid_grades_preserve_their_sourc
 }
 
 #[tokio::test]
-async fn exhausted_search_quota_charges_each_attempt_and_saves_no_partial_quiz() {
+async fn exhausted_search_quota_releases_the_failed_verification_and_saves_no_partial_quiz() {
     let mut verified = grounded(WEIGHT);
     verified["candidates"][0]["groundingMetadata"]["webSearchQueries"] =
         json!(["weight", "mass", "gravity", "newtons", "kg", "Earth"]);
     let mut responses = vec![drafts(), Json(verified).into_response()];
-    responses.extend((0..3).map(|_| StatusCode::TOO_MANY_REQUESTS.into_response()));
+    responses.push(StatusCode::TOO_MANY_REQUESTS.into_response());
     let (app, pool, guest, path, calls) = seeded(responses).await;
     let url = format!("/quizzes/{path}/1");
     assert_eq!(
         send(&app, &url, &guest, json!({})).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     let ledger: (i64, i64) = sqlx::query_as(
         "SELECT reserved_micros, (SELECT count(*) FROM quiz_questions WHERE path_id = $1)
          FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1",
@@ -352,7 +352,7 @@ async fn exhausted_search_quota_charges_each_attempt_and_saves_no_partial_quiz()
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(ledger, (308_000, 0));
+    assert_eq!(ledger, (89_000, 0));
 }
 
 fn wav(samples: u32) -> Vec<u8> {
@@ -376,7 +376,7 @@ fn audio(bytes: &[u8]) -> Response {
 }
 
 #[tokio::test]
-async fn speech_is_private_after_reveal_and_charges_each_attempt_without_blocking_the_quiz() {
+async fn speech_is_private_after_reveal_and_releases_failed_attempts_without_blocking_the_quiz() {
     let clip = wav(24_000 * 30);
     let (app, pool, guest, path, calls) = seeded_with_speech(
         Some(198_000),
@@ -388,6 +388,7 @@ async fn speech_is_private_after_reveal_and_charges_each_attempt_without_blockin
             audio(&clip),
             audio(&wav(100)[..200]),
             audio(&wav(24_000 * 30 + 1)),
+            StatusCode::TOO_MANY_REQUESTS.into_response(),
             StatusCode::TOO_MANY_REQUESTS.into_response(),
             candidate("STOP", verdict("correct", "Yes, weight is mg.", 1)),
         ],
@@ -430,7 +431,7 @@ async fn speech_is_private_after_reveal_and_charges_each_attempt_without_blockin
         (StatusCode::BAD_GATEWAY, 6),
         (StatusCode::BAD_GATEWAY, 7),
         (StatusCode::TOO_MANY_REQUESTS, 8),
-        (StatusCode::TOO_MANY_REQUESTS, 8),
+        (StatusCode::TOO_MANY_REQUESTS, 9),
     ] {
         assert_eq!(
             send(&app, &speech, &guest, json!({})).await.status(),
@@ -440,7 +441,7 @@ async fn speech_is_private_after_reveal_and_charges_each_attempt_without_blockin
     }
     let reserved: i64 = sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1")
         .bind(path).fetch_one(&pool).await.unwrap();
-    assert_eq!(reserved, 195_000);
+    assert_eq!(reserved, 184_000);
     sqlx::query("UPDATE quiz_questions SET verified_at = now() - interval '31 minutes' WHERE path_id = $1 AND position = 1")
         .bind(path).execute(&pool).await.unwrap();
     let retry = read(submit().await, StatusCode::OK).await;

@@ -96,6 +96,7 @@ fn router(app: App) -> Router {
         .merge(quiz::routes())
         .layer(DefaultBodyLimit::max(4096))
         .layer(inertia::axum::InertiaLayer::new(config))
+        .route("/health", get(health))
         .nest_service(
             "/assets",
             tower_http::set_header::SetResponseHeader::overriding(
@@ -105,6 +106,23 @@ fn router(app: App) -> Router {
             ),
         )
         .with_state(app)
+}
+
+async fn health(State(app): State<App>) -> impl IntoResponse {
+    let check = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query("SELECT 1").execute(&app.pool),
+    )
+    .await;
+    let (code, status) = match check {
+        Ok(Ok(_)) => (StatusCode::OK, "ok"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
+    };
+    (
+        code,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "status": status })),
+    )
 }
 
 struct Failure(StatusCode, &'static str);

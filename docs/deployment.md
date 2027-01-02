@@ -131,7 +131,7 @@ done
 ```
 
 - Confirm JS and CSS responses include `Cache-Control: no-cache`, the HTML asset URLs include `?v=<release commit>`, content types are correct, the certificate is valid and HTTP redirects. Verify the page renders and a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
-- There is no dedicated health route. A fresh `GET /` writes a guest and session. Use `GET /assets/app.css` for repeated liveness probes and `psql -X -c 'SELECT 1'` separately for database connectivity. Alert on failures.
+- Use `GET /health` for repeated liveness probes. It requires no session or authentication and returns HTTP 200 with `{"status":"ok"}` when the database responds, or HTTP 503 with `{"status":"db_unavailable"}` when it does not. Alert on failures.
 - Confirm the offline state before enabling spend. Only with approved limits, inject the server key, set both caps and restart. Verify the expected form state without submitting a paid request. Check the supervisor restarts the app with its working directory and environment intact before opening traffic.
 
 ## Backup, restore and rollback

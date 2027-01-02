@@ -80,7 +80,7 @@ async fn start(
         .map_err(|error| quiz_failure(error, "Couldn't verify the quiz. Please try again."))?;
     let first = questions.first().ok_or(Failure(
         StatusCode::UNPROCESSABLE_ENTITY,
-        "No questions could be verified. Try another lesson.",
+        "We couldn’t ground this lesson in reliable web sources. Try again, or choose another lesson.",
     ))?;
     let prompt = first.prompt.clone();
     let quiz = Uuid::new_v4();

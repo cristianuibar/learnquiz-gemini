@@ -22,6 +22,16 @@ use tokio::sync::OnceCell;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
+#[test]
+fn bind_addr_defaults_to_loopback_and_accepts_an_override() {
+    assert_eq!(bind_addr(None).unwrap().to_string(), "127.0.0.1:8000");
+    assert_eq!(
+        bind_addr(Some("0.0.0.0:8000")).unwrap().to_string(),
+        "0.0.0.0:8000"
+    );
+    assert!(bind_addr(Some("not-an-address")).is_err());
+}
+
 pub async fn pool() -> PgPool {
     static DATABASE: OnceCell<PgConnectOptions> = OnceCell::const_new();
     connect(&DATABASE).await

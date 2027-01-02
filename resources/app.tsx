@@ -35,27 +35,34 @@ async function apiRequest(path: string, data?: Record<string, string | number> |
   return response
 }
 
-function Account({ email }: Pick<HomeProps, 'email'>) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const [register, setRegister] = useState(false)
+function Account({ email }: { email: string }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const action = register ? 'Create account' : 'Log in'
 
-  async function authenticate(path: string, data: Record<string, string>) {
+  async function logout() {
     setBusy(true)
     setError('')
     try {
-      await apiRequest(path, data)
-      if (path === '/register') window.location.reload()
-      else window.location.assign('/')
+      await apiRequest('/logout', {})
+      window.location.assign('/')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Please try again.')
       setBusy(false)
     }
   }
 
-  function submit(event: SubmitEvent<HTMLFormElement>) {
+  return <div className="flex min-w-0 items-center gap-3">
+    <span className="truncate text-sm">{email}</span>
+    <button className="secondary shrink-0" disabled={busy} onClick={logout}>Log out</button>
+    {error && <p role="alert">{error}</p>}
+  </div>
+}
+
+function Login() {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
     const fields = new FormData(event.currentTarget)
     const password = String(fields.get('password'))
@@ -64,49 +71,33 @@ function Account({ email }: Pick<HomeProps, 'email'>) {
       setError('Use a password of 10–72 bytes. Some characters use more than one byte.')
       return
     }
-    authenticate(register ? '/register' : '/login', { email: String(fields.get('email')).trim(), password })
-  }
-
-  if (email) {
-    return <div className="flex min-w-0 items-center gap-3">
-      <span className="truncate text-sm">{email}</span>
-      <button className="secondary shrink-0" disabled={busy} onClick={() => authenticate('/logout', {})}>Log out</button>
-      {error && <p role="alert">{error}</p>}
-    </div>
-  }
-
-  function open(create: boolean) {
-    setRegister(create)
+    setBusy(true)
     setError('')
-    dialog.current?.showModal()
+    try {
+      await apiRequest('/login', { email: String(fields.get('email')).trim(), password })
+      window.location.assign('/')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Please try again.')
+      setBusy(false)
+    }
   }
 
-  return <>
-    <div className="flex items-center gap-3 sm:gap-6">
-      <button onClick={() => open(false)}>Log in</button>
-      <button className="secondary" onClick={() => open(true)}>Create account</button>
-    </div>
-    <dialog ref={dialog} aria-labelledby="account-title" onCancel={event => {
-      if (busy) event.preventDefault()
-    }} onClose={event => event.currentTarget.querySelector('form')?.reset()}>
-      <form className="grid gap-5" onSubmit={submit}>
-        <div className="flex items-center justify-between">
-          <h2 id="account-title">{action}</h2>
-          <button type="button" aria-label="Close" disabled={busy} className="size-10 text-2xl"
-            onClick={() => dialog.current?.close()}>×</button>
-        </div>
-        {register && <p>Your paths and reviews will stay with this account.</p>}
-        <label>Email
-          <input type="email" name="email" required autoComplete="username" autoFocus />
-        </label>
-        <label>Password {register && <span className="text-sm">(10–72 bytes)</span>}
-          <input type="password" name="password" required autoComplete={register ? 'new-password' : 'current-password'} />
-        </label>
-        {error && <p role="alert">{error}</p>}
-        <button className="primary" disabled={busy}>{busy ? 'Please wait…' : action}</button>
-      </form>
-    </dialog>
-  </>
+  return <main className="px-5 pt-[8vh] pb-14">
+    <form className="login grid gap-5" onSubmit={submit}>
+      <div>
+        <h1 className="text-3xl">Log in</h1>
+        <p className="mt-2">Access is by invitation only.</p>
+      </div>
+      <label>Email
+        <input type="email" name="email" required autoComplete="username" />
+      </label>
+      <label>Password
+        <input type="password" name="password" required autoComplete="current-password" />
+      </label>
+      {error && <p role="alert">{error}</p>}
+      <button className="primary" disabled={busy}>{busy ? 'Logging in…' : 'Log in'}</button>
+    </form>
+  </main>
 }
 
 function NewPath({ geminiAvailable, fileSearchAvailable, demo, email, paths }: HomeProps) {
@@ -185,7 +176,7 @@ function NewPath({ geminiAvailable, fileSearchAvailable, demo, email, paths }: H
           }} />}
         <button className="primary shrink-0" aria-describedby={file ? 'file-privacy' : undefined}
           disabled={!geminiAvailable || busy || (!file && !topic.trim())}>
-          {busy ? 'Creating…' : error ? 'Try again' : email || paths.length ? 'Create path' : 'Start as a guest'}
+          {busy ? 'Creating…' : error ? 'Try again' : 'Create path'}
         </button>
       </div>
       {geminiAvailable && <div className="mt-4">
@@ -575,7 +566,7 @@ function ResetDemo() {
 function Home(props: HomeProps) {
   const { email, demo, geminiAvailable, nextReview, reviewAt, paths, path } = props
   const date = reviewAt ? new Date(reviewAt * 1000) : null
-  return <>
+  const header = (
     <header className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-4 sm:px-10 sm:py-6">
       <a href="/" className="flex items-center gap-2 text-xl font-bold tracking-tight">
         <svg width="28" height="28" viewBox="0 0 30 30" aria-hidden="true" fill="var(--violet)">
@@ -583,8 +574,12 @@ function Home(props: HomeProps) {
         </svg>
         <span>LearnQuiz<span className="max-sm:sr-only"> Gemini</span></span>
       </a>
-      <Account email={email} />
+      {email && <Account email={email} />}
     </header>
+  )
+  if (!demo && !email) return <>{header}<Login /></>
+  return <>
+    {header}
     {geminiAvailable && <p className="banner">{demo ? 'Local demo · Sample content and grading' : 'Live generation with Gemini'}</p>}
     <main className="mx-auto max-w-2xl px-5 pt-7 pb-14 wrap-anywhere sm:pt-12">
       {path ? <article>

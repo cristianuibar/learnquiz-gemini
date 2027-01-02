@@ -19,7 +19,7 @@ use laravel::inertia::{Config, Inertia};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
-use std::{net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -29,6 +29,7 @@ const BUILD_ID: &str = env!("LEARNQUIZ_BUILD_ID");
 struct App {
     pool: PgPool,
     gemini: Gemini,
+    demo: bool,
 }
 
 fn bind_addr(configured: Option<&str>) -> anyhow::Result<SocketAddr> {
@@ -39,10 +40,34 @@ fn bind_addr(configured: Option<&str>) -> anyhow::Result<SocketAddr> {
 }
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--check-pdf") {
-        return document::check_pdf();
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--check-pdf") => document::check_pdf(),
+        Some(command @ ("create-user" | "set-password")) => {
+            let email = args
+                .next()
+                .filter(|_| args.next().is_none())
+                .ok_or_else(|| anyhow::anyhow!("Usage: learnquiz-gemini {command} <email>"))?;
+            manage_account(command, &email)
+        }
+        _ => serve(),
     }
-    serve()
+}
+
+#[tokio::main]
+async fn manage_account(command: &str, email: &str) -> anyhow::Result<()> {
+    let (password, generated) = auth::read_password(io::stdin().lock())?;
+    let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    sqlx::migrate!().run(&pool).await?;
+    if command == "create-user" {
+        auth::create_user(&pool, email, &password).await?;
+    } else {
+        auth::set_password(&pool, email, &password).await?;
+    }
+    if generated {
+        println!("{password}");
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -60,7 +85,11 @@ async fn serve() -> anyhow::Result<()> {
         let pool = PgPool::connect(&url).await?;
         let gemini = Gemini::from_env(pool.clone())?;
         sqlx::migrate!().run(&pool).await?;
-        let app = App { pool, gemini };
+        let app = App {
+            pool,
+            gemini,
+            demo: false,
+        };
         if app.gemini.available() {
             tokio::spawn(file_search::cleanup(app.clone()));
         }
@@ -80,7 +109,6 @@ fn router(app: App) -> Router {
     });
     Router::new()
         .route("/", get(home))
-        .route("/register", post(auth::register))
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
         .route("/paths", post(create_path))
@@ -133,10 +161,23 @@ async fn home(
     State(app): State<App>,
     headers: HeaderMap,
     inertia: Inertia,
-    demo: Option<Extension<demo::Demo>>,
     requested: Option<Path<Uuid>>,
 ) -> Result<Response, Failure> {
-    let (learner, email, cookie) = auth::visit(&app.pool, &headers).await?;
+    let Some(auth::Visit {
+        id: learner,
+        email,
+        cookie,
+    }) = auth::visit(&app, &headers).await?
+    else {
+        return Ok(home_response(
+            inertia,
+            json!({
+                "email": null, "paths": [], "path": null, "demo": false,
+                "nextReview": null, "reviewAt": null, "geminiAvailable": false,
+                "fileSearchAvailable": false, "fileIndexed": false
+            }),
+        ));
+    };
     let paths = sqlx::query_as::<_, SavedPath>(
         "SELECT id, topic, from_document FROM learning_paths WHERE learner_id = $1 ORDER BY created_at DESC, id",
     )
@@ -181,13 +222,13 @@ async fn home(
     } else {
         None
     };
-    let page = inertia.render(
-        "Home",
+    let mut response = home_response(
+        inertia,
         json!({
             "email": email,
             "paths": paths,
             "path": path,
-            "demo": demo.is_some(),
+            "demo": app.demo,
             "nextReview": review.as_ref().map(|(id, prompt, ..)| json!({"id": id, "prompt": prompt})),
             "reviewAt": review.and_then(|(_, _, due, time)| (!due).then_some(time)),
             "geminiAvailable": app.gemini.available(),
@@ -195,14 +236,19 @@ async fn home(
             "fileIndexed": indexed
         }),
     );
+    if let Some(cookie) = cookie {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    Ok(response)
+}
+
+fn home_response(inertia: Inertia, props: serde_json::Value) -> Response {
+    let page = inertia.render("Home", props);
     let mut response = laravel::http::IntoResponse::into_response(page).into_http();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
     headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
-    if let Some(cookie) = cookie {
-        headers.insert(header::SET_COOKIE, cookie);
-    }
-    Ok(response)
+    response
 }
 
 #[derive(Deserialize)]
@@ -215,7 +261,7 @@ async fn create_path(
     headers: HeaderMap,
     Json(input): Json<Topic>,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     let topic = input.topic.trim();
     if !gemini::valid_topic(topic) {
         return Err(Failure(
@@ -246,7 +292,7 @@ async fn create_document_path(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     let (source, permit) = document::read(body, slots.uploads).await?;
     let id = generate_path(&app, learner.id, &source).await?;
     drop(permit);

@@ -2,16 +2,13 @@ mod science;
 
 use crate::{App, Failure, Gemini, auth};
 use axum::{
-    Extension, Router,
+    Router,
     extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
 use sqlx::{PgPool, postgres::PgConnectOptions};
 use tokio::net::TcpListener;
-
-#[derive(Clone)]
-pub struct Demo;
 
 pub fn enabled() -> bool {
     std::env::args().nth(1).as_deref() == Some("--demo")
@@ -33,17 +30,17 @@ pub async fn router(pool: PgPool) -> anyhow::Result<Router> {
     let mock = Router::new().route("/", post(science::generate));
     tokio::spawn(async move { axum::serve(listener, mock).await });
     let gemini = Gemini::mock(pool.clone(), endpoint)?;
-    Ok(crate::router(App {
-        pool: pool.clone(),
+    let app = App {
+        pool,
         gemini,
-    })
-    .route("/demo/reset", post(reset).with_state(pool))
-    .layer(Extension(Demo)))
+        demo: true,
+    };
+    Ok(crate::router(app.clone()).route("/demo/reset", post(reset).with_state(app)))
 }
 
-async fn reset(State(pool): State<PgPool>, headers: HeaderMap) -> Result<StatusCode, Failure> {
-    let learner = auth::session(&pool, &headers).await?;
-    let mut tx = pool.begin().await?;
+async fn reset(State(app): State<App>, headers: HeaderMap) -> Result<StatusCode, Failure> {
+    let learner = auth::session(&app, &headers).await?;
+    let mut tx = app.pool.begin().await?;
     let questions: Vec<uuid::Uuid> = sqlx::query_scalar(
         "SELECT q.id FROM quiz_questions q JOIN learning_paths p ON q.path_id = p.id
          WHERE p.learner_id = $1",

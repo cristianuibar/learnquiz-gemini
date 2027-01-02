@@ -74,7 +74,14 @@ async fn server(
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut gemini = Gemini::mock(pool.clone(), endpoint).unwrap();
     gemini.file_search = enabled;
-    (App { pool, gemini }, calls)
+    (
+        App {
+            pool,
+            gemini,
+            demo: false,
+        },
+        calls,
+    )
 }
 
 async fn read(response: Response, status: StatusCode) -> Value {
@@ -83,7 +90,7 @@ async fn read(response: Response, status: StatusCode) -> Value {
 }
 
 async fn create(app: &Router, opt_in: bool, indexed: bool) -> (String, String) {
-    let guest = cookie(&send(app, "/", "", Value::Null).await);
+    let (guest, _) = fresh_session(app, &pool().await).await;
     let mut request = upload(&guest, photo(ImageFormat::Png));
     if opt_in {
         *request.uri_mut() = "/paths/document?index=true".parse().unwrap();
@@ -126,7 +133,7 @@ async fn failed_import_deletes_the_store_and_preserves_the_private_path() {
     let (app, calls) = server(pool().await, true, responses).await;
     let app = router(app);
     let (owner, id) = create(&app, true, false).await;
-    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    let (other, _) = fresh_session(&app, &pool().await).await;
     assert_private_path(&app, &owner, &other, &id, true).await;
     assert_eq!(
         *calls.lock().unwrap(),
@@ -164,7 +171,7 @@ async fn owner_gets_only_cited_answers_and_can_retry_removal_after_a_provider_fa
     page(send(&app, &format!("/paths/{id}"), &owner, Value::Null).await)
         .await
         .equals("fileIndexed", true);
-    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    let (other, _) = fresh_session(&app, &pool).await;
     let ask = format!("/files/{id}/ask");
     let remove = format!("/files/{id}/remove");
     let question = json!({"position":1,"question":QUESTION});
@@ -264,10 +271,7 @@ async fn full_storage_keeps_upload_ephemeral_and_expiry_retries_even_with_search
     )
     .await;
     let app = router(state.clone());
-    let owner = cookie(&send(&app, "/", "", Value::Null).await);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::COOKIE, owner.parse().unwrap());
-    let (learner, _, _) = auth::visit(&state.pool, &headers).await.ok().unwrap();
+    let (owner, learner) = fresh_session(&app, &state.pool).await;
     let path: Uuid = sqlx::query_scalar(
         "WITH paths AS (
              INSERT INTO learning_paths (learner_id, topic, from_document)

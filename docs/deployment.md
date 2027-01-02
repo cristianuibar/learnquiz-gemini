@@ -62,13 +62,13 @@ Set these in the site's private server process environment. The app reads them a
 | --- | --- | --- |
 | `BIND_ADDR` | `0.0.0.0:8000` | Listen address. Unset defaults to `127.0.0.1:8000`. Production on Enhance uses `0.0.0.0:8000` because the proxy reaches the site across its network namespace. |
 | `DATABASE_URL` | `postgres:///learnquiz?host=/var/run/postgresql&port=5432&user=learnquiz` | Required SQLx socket connection. Enter the literal value in the panel. |
-| `GEMINI_API_KEY` | Omit | Only the Rust process may receive the restricted Gemini key through secret injection. With no key, guest access and authentication still work. |
-| `GEMINI_USER_DAILY_CENTS` | `0` | Per guest or account. Unset defaults to 150 US cents. |
+| `GEMINI_API_KEY` | Omit | Only the Rust process may receive the restricted Gemini key through secret injection. With no key, invited users can still log in and reopen saved paths. |
+| `GEMINI_USER_DAILY_CENTS` | `0` | Per account. Unset defaults to 150 US cents. |
 | `GEMINI_GLOBAL_DAILY_CENTS` | `0` | Across all learners. Unset defaults to 2,000 US cents. |
 
 With `BIND_ADDR=0.0.0.0:8000`, the app relies on the host's network namespace and firewall, not loopback, for isolation. Confirm only the platform proxy can reach port 8000.
 
-Either zero cap blocks new reservations. With a key present, the form still appears and returns 429 at the cap. Use nonnegative whole cents. Each model attempt reserves $0.002 for a topic or $0.007 for a file against both UTC-day limits before sending. Attempts that fail before a billable response release their reservations. A 429 is retried at most once, only when Google supplies `Retry-After` or `retryDelay`; a requested delay over 30 seconds fails fast instead of retrying. Other transient server errors, timeouts and connection failures can retry twice. Successful HTTP responses keep their reservations even when unusable, and interrupted in-flight attempts remain reserved because their provider outcome is unknown. `gemini_model_calls` records operation, attempt, status and outcome for paid model attempts, linked to the estimate and reservation state in `gemini_reservations`, without prompts, answers or documents. A fresh guest can get another per-user allowance. The global limit still applies. These are estimates for this database only. Check [pricing and assumptions](../README.md#gemini-and-spending), configure provider quotas and billing alerts, and monitor actual usage. Alerts alone cannot stop spend.
+Either zero cap blocks new reservations. With a key present, the form still appears for logged-in users and returns 429 at the cap. Use nonnegative whole cents. Each model attempt reserves $0.002 for a topic or $0.007 for a file against both UTC-day limits before sending. Attempts that fail before a billable response release their reservations. A 429 is retried at most once, only when Google supplies `Retry-After` or `retryDelay`; a requested delay over 30 seconds fails fast instead of retrying. Other transient server errors, timeouts and connection failures can retry twice. Successful HTTP responses keep their reservations even when unusable, and interrupted in-flight attempts remain reserved because their provider outcome is unknown. `gemini_model_calls` records operation, attempt, status and outcome for paid model attempts, linked to the estimate and reservation state in `gemini_reservations`, without prompts, answers or documents. These are estimates for this database only. Check [pricing and assumptions](../README.md#gemini-and-spending), configure provider quotas and billing alerts, and monitor actual usage. Alerts alone cannot stop spend.
 
 Use Enhance's persistent application facility or a host-managed supervisor that survives container restarts. There is no `systemctl --user`. Configure one foreground process as the site account with the following settings, substituting the private site path outside the document root.
 
@@ -102,6 +102,16 @@ ln -s "releases/$revision" current.new && mv -Tf current.new current
 
 **Start the persistent app.** It reads the Gemini settings, runs pending embedded migrations and serves on `BIND_ADDR` (default `127.0.0.1:8000`). Do not apply the SQL files manually. Check `psql -X -c 'SELECT version, success FROM _sqlx_migrations ORDER BY version'` against the release's [migrations](../migrations). All versions must be present and successful. Stop a restart loop and investigate any mismatch. Never edit migration history to force startup.
 
+## Create the judge account
+
+The live app is invite-only. In a private shell as the site account, set the same `DATABASE_URL` as the persistent app, go to `/home/learnquiz/app/current`, and substitute the organizer-approved judge email:
+
+```sh
+./learnquiz-gemini create-user judge@example.org </dev/null
+```
+
+The command runs pending migrations and refuses duplicates. If stdin is empty, as with `</dev/null`, it prints a generated password once on success. Share it with the judge through an approved secure channel; never paste it into a ticket or leave it in logs. Use the same command for each other invited account. For a reset, run `./learnquiz-gemini set-password judge@example.org </dev/null`. Both commands also accept a 10–72 byte password piped on stdin from a private source, never as a command argument.
+
 ## Serve HTTPS and check the release
 
 Use Enhance's managed certificate and renewal for the approved hostname. Redirect HTTP to HTTPS. Proxy all paths, including `/assets/`, to the same process. On Dragon the platform proxy is outside the site's network namespace, so configure the upstream as the site's namespace address on port 8000 rather than loopback. For an Nginx HTTPS virtual host in the same namespace, the equivalent location is below. Use the panel's supported configuration mechanism and validate before reloading. Disable site and CDN caching. Do not add or override `Cache-Control` at the proxy: the app sends `Cache-Control: no-cache` for every `/assets/` response and changes the asset query string when the release commit changes. Browsers can still revalidate with the file validators. Purge old cached assets on cutover and rollback.
@@ -130,8 +140,8 @@ for base in http://127.0.0.1:8000 "$origin"; do
 done
 ```
 
-- Confirm JS and CSS responses include `Cache-Control: no-cache`, the HTML asset URLs include `?v=<release commit>`, content types are correct, the certificate is valid and HTTP redirects. Verify the page renders and a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
-- There is no dedicated health route. A fresh `GET /` writes a guest and session. Use `GET /assets/app.css` for repeated liveness probes and `psql -X -c 'SELECT 1'` separately for database connectivity. Alert on failures.
+- Confirm JS and CSS responses include `Cache-Control: no-cache`, the HTML asset URLs include `?v=<release commit>`, content types are correct, the certificate is valid and HTTP redirects. In a fresh browser session verify that only the invitation login is shown and there is no session cookie. Log in with an invited account and verify that a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
+- There is no dedicated health route. A fresh `GET /` renders the login page without writing a learner or session. Use `GET /assets/app.css` for repeated liveness probes and `psql -X -c 'SELECT 1'` separately for database connectivity. Alert on failures.
 - Confirm the offline state before enabling spend. Only with approved limits, inject the server key, set both caps and restart. Verify the expected form state without submitting a paid request. Check the supervisor restarts the app with its working directory and environment intact before opening traffic.
 
 ## Backup, restore and rollback

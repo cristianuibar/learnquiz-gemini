@@ -8,7 +8,7 @@
 
 ## What a learner can do
 
-- **Start as a guest.** There’s no sign-up requirement or paywall. Type a topic to get a saved path of three to five lessons, each with a specific goal.
+- **Create a learning path.** The live app is invite-only, with no guest access or public signup. After logging in, type a topic to get a saved path of three to five lessons, each with a specific goal.
 - **Test a lesson.** Answer one question at a time. The correction shows what was right or missing, the reference answer, sources and Google Search suggestions. A quiz can have one or two questions. If neither answer has sufficient support, the app offers no quiz.
 - **Plan the next practice.** Each graded question gets a first review 24 hours later, whatever the grade. Home shows the earliest prompt and its local due time or **Due now**. The [scheduler](migrations/0006_spaced_reviews.sql) supports spaced intervals, but the current screen only displays the next review. There’s no review submission or notification.
 - **Start from study material.** One unlocked PDF (1–10 pages) or JPEG/PNG (up to 4096 pixels per side), up to 5 MiB, can also produce a path. Only typed topics get web-backed quizzes.
@@ -48,7 +48,16 @@ Open [localhost:8000](http://localhost:8000) in a browser that accepts Secure co
 2. Enter `rain` and choose **Check answer**. Read the puddle explanation and sample source before leaving the correction.
 3. Choose **Next question**, check `sun`, then **Finish & see review**. To repeat, **Reset demo** deletes this demo guest’s paths and reviews after confirmation.
 
-Stop the demo with Ctrl+C. Run `cargo run --locked` for the regular app. Without a key, guests can sign up, log in and reopen saved paths. For live generation, set `GEMINI_API_KEY` privately in the Rust server environment before starting it. Keep it out of Git and frontend variables. Live requests can incur charges.
+Stop the demo with Ctrl+C. To use the regular app, create an account on the same `DATABASE_URL` and start the server:
+
+```sh
+cargo run --locked -- create-user learner@example.org </dev/null
+cargo run --locked
+```
+
+`learnquiz-gemini create-user <email>` refuses an existing email address. Use `learnquiz-gemini set-password <email>` to reset an existing account (or `cargo run --locked -- set-password learner@example.org </dev/null` locally). Both commands accept a password of 10–72 bytes piped on stdin. If stdin is empty, as with `</dev/null`, the command generates a password and prints it once on success. Keep it private and share it through a secure channel.
+
+Without a key, invited users can still log in and reopen saved paths. For live generation, set `GEMINI_API_KEY` privately in the Rust server environment before starting it. Keep it out of Git and frontend variables. Live requests can incur charges.
 
 ## Gemini at runtime
 
@@ -68,21 +77,21 @@ The server reserves estimated costs against **both** limits in PostgreSQL before
 
 | Server variable | Default per UTC day |
 | --- | --- |
-| `GEMINI_USER_DAILY_CENTS` | 150 US cents ($1.50) per guest or account |
+| `GEMINI_USER_DAILY_CENTS` | 150 US cents ($1.50) per account |
 | `GEMINI_GLOBAL_DAILY_CENTS` | 2,000 US cents ($20) across this database |
 
 A topic or quiz draft reserves $0.002, a document $0.007 and grading $0.003. Each verification conservatively reserves $0.073 including five Search queries. After a successful verification response, that reservation is settled to $0.003 plus $0.014 for each reported Search query, releasing the unused part of the five-query allowance from both the learner and global ledgers. Reported searches above the allowance remain charged. A two-question quiz with one reported Search per verification and both answers graded therefore records an estimated $0.042, up to $0.154 within the five-search allowances before retries or extra searches. Optional transcription, indexing, file Q&A and speech reserve $0.016, $0.004, $0.008 and $0.011 respectively.
 
 Attempts that fail before a billable response, including a quota refusal, server error or connection/timeout before response headers, release their reservations. A successful HTTP response keeps its reservation even when its content is unusable, because generation may be billable. If the server stops while an attempt is in flight, that reservation remains as a conservative upper bound because the provider outcome is unknown. Each paid model attempt is recorded in `gemini_model_calls` with its operation, attempt number, HTTP status and outcome, linked to the estimate and reservation state in `gemini_reservations`; neither table stores prompts, answers or documents.
 
-A 429 is retried at most once, only when Google supplies `Retry-After` or `retryDelay`, after waiting at least that long. A requested delay over 30 seconds fails fast instead of retrying. Other transient server errors, timeouts and connection failures can retry twice. A new guest gets a fresh individual allowance while the global limit still applies. Extra reported searches can push the ledger over budget, and query counts and [provider prices](https://ai.google.dev/gemini-api/docs/pricing) can differ from estimates. These limits cannot guarantee a maximum Google bill.
+A 429 is retried at most once, only when Google supplies `Retry-After` or `retryDelay`, after waiting at least that long. A requested delay over 30 seconds fails fast instead of retrying. Other transient server errors, timeouts and connection failures can retry twice. Extra reported searches can push the ledger over budget, and query counts and [provider prices](https://ai.google.dev/gemini-api/docs/pricing) can differ from estimates. These limits cannot guarantee a maximum Google bill.
 
 ## Privacy and limitations
 
-- **Identity and progress.** A 30-day Secure, HttpOnly cookie identifies the session. Losing it loses guest access. Creating an account preserves progress. Logging into an existing account switches to its data. PostgreSQL stores session token digests, optional email and password hash, paths, quiz answers, corrections and schedules. The tab keeps the active question ID and draft in session storage.
+- **Identity and progress.** A 30-day Secure, HttpOnly cookie identifies the session. Log in again to reopen your saved paths and reviews if the cookie is lost. PostgreSQL stores session token digests, account email addresses and password hashes, paths, quiz answers, corrections and schedules. The tab keeps the active question ID and draft in session storage.
 - **What Google receives.** Live requests send relevant study content, including submitted answers, without adding account or session identifiers. Uploads can include embedded metadata. LearnQuiz discards the original after processing, but saved lessons can reveal its contents. Share only material you can send to Google under its [API terms](https://ai.google.dev/gemini-api/terms).
 - **Quiz verification.** Google stores Search grounding prompts, supplied context and output for 30 days. This includes the proposed question and answer, even when File Search is off.
-- **Optional File Search.** File Search sends the file again for transcription and stores the transcript at Google. **Remove indexed transcript** requests deletion and keeps the lessons. Access expires after seven days. The server retries cleanup with a configured key, so outages or key removal can delay deletion. A lost guest cookie also prevents manual removal.
+- **Optional File Search.** File Search sends the file again for transcription and stores the transcript at Google. **Remove indexed transcript** requests deletion and keeps the lessons. Access expires after seven days. The server retries cleanup with a configured key, so outages or key removal can delay deletion.
 - **Check the evidence.** Models can misread material or grade incorrectly. Search citations support the reference answer. They do not establish that every explanation is correct. The server holds source links and Search suggestions in memory for one delivery, up to 30 minutes. Reloading a graded answer restores feedback without those links. After expiry or a server restart, start a new quiz for unanswered questions.
 
 ## Origin and credits

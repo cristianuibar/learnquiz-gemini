@@ -192,12 +192,9 @@ async fn seeded_in_pool(
     let app = router(App {
         pool: pool.clone(),
         gemini,
+        demo: false,
     });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::COOKIE, guest.parse().unwrap());
-    headers.insert("x-learnquiz", "1".parse().unwrap());
-    let owner = auth::session(&pool, &headers).await.ok().unwrap().id;
+    let (guest, owner) = fresh_session(&app, &pool).await;
     let path: Uuid = sqlx::query_scalar(
         "INSERT INTO learning_paths (learner_id, topic) VALUES ($1,'Gravity') RETURNING id",
     )
@@ -223,7 +220,7 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
         candidate("STOP", verdict("correct", CORRECT_FEEDBACK, 1)),
     ])
     .await;
-    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    let (other, _) = fresh_session(&app, &pool).await;
     let url = format!("/quizzes/{path}/1");
     assert_eq!(
         send(&app, &url, &other, json!({})).await.status(),
@@ -254,6 +251,7 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
     let restarted = router(App {
         pool: pool.clone(),
         gemini: Gemini::new(pool.clone(), None).unwrap(),
+        demo: false,
     });
     assert_eq!(
         resume(&restarted, &guest).await.unwrap().status(),
@@ -666,7 +664,7 @@ async fn speech_is_private_after_reveal_and_releases_failed_attempts_without_blo
     let submit = || send(&app, &url, &guest, json!({"answer":APPROXIMATE}));
     let result = read(submit().await, StatusCode::OK).await;
     assert_eq!(result["speechUrl"], speech);
-    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    let (other, _) = fresh_session(&app, &pool).await;
     assert_eq!(
         send(&app, &speech, &other, json!({})).await.status(),
         StatusCode::NOT_FOUND

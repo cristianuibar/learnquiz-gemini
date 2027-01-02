@@ -123,7 +123,7 @@ async fn remove(
     Path(path): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<StatusCode, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     sqlx::query_scalar::<_, Uuid>(
         "UPDATE file_indexes SET ready = false, expires_at = now()
          FROM learning_paths WHERE path_id = $1 AND id = path_id AND learner_id = $2 AND store IS NOT NULL
@@ -150,7 +150,7 @@ async fn ask(
     headers: HeaderMap,
     Json(input): Json<Question>,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     if !app.gemini.search_available() {
         return Err(MISSING);
     }

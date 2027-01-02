@@ -5,26 +5,34 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use cookie::Cookie;
 use email_address::{EmailAddress, Options};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
+use std::io::Read;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-fn cookie_name() -> &'static str {
-    if crate::demo::enabled() {
+fn cookie_name(demo: bool) -> &'static str {
+    if demo {
         "__Host-learnquiz-demo"
     } else {
         "__Host-learnquiz"
     }
 }
 
-const EXPIRED: Failure = Failure(
-    StatusCode::UNAUTHORIZED,
-    "Refresh the page to start a new session.",
-);
+fn expired(demo: bool) -> Failure {
+    Failure(
+        StatusCode::UNAUTHORIZED,
+        if demo {
+            "Refresh the page to start a new session."
+        } else {
+            "Log in to continue."
+        },
+    )
+}
 const BUSY: Failure = Failure(
     StatusCode::TOO_MANY_REQUESTS,
     "Please try again in a moment.",
@@ -37,69 +45,98 @@ pub struct Session {
     hash: Vec<u8>,
 }
 
-async fn lookup(pool: &PgPool, headers: &HeaderMap) -> Result<Option<Session>, Failure> {
-    let Some(token) = headers
+fn token_hash(headers: &HeaderMap, demo: bool) -> Option<Vec<u8>> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(Cookie::split_parse)
         .flatten()
-        .find(|cookie| cookie.name() == cookie_name())
+        .find(|cookie| cookie.name() == cookie_name(demo))
         .and_then(|cookie| Uuid::parse_str(cookie.value()).ok())
-    else {
+        .map(|token| Sha256::digest(token.as_bytes()).to_vec())
+}
+
+async fn lookup(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    demo: bool,
+) -> Result<Option<Session>, Failure> {
+    let Some(hash) = token_hash(headers, demo) else {
         return Ok(None);
     };
-    let hash = Sha256::digest(token.as_bytes()).to_vec();
     let row = sqlx::query_as::<_, (Uuid, Option<String>)>(
         "SELECT id, email FROM sessions JOIN learners ON learner_id = id
-         WHERE token_hash = $1 AND expires_at > now()",
+         WHERE token_hash = $1 AND expires_at > now() AND ($2 OR email IS NOT NULL)",
     )
     .bind(&hash)
+    .bind(demo)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(id, email)| Session { id, email, hash }))
 }
 
-pub async fn session(pool: &PgPool, headers: &HeaderMap) -> Result<Session, Failure> {
+fn check_header(headers: &HeaderMap) -> Result<(), Failure> {
     if !headers.get("x-learnquiz").is_some_and(|v| v == "1") {
         return Err(Failure(StatusCode::FORBIDDEN, "Request refused."));
     }
-    lookup(pool, headers).await?.ok_or(EXPIRED)
+    Ok(())
 }
 
-fn cookie(token: &str, seconds: u32) -> HeaderValue {
+pub async fn session(app: &App, headers: &HeaderMap) -> Result<Session, Failure> {
+    check_header(headers)?;
+    lookup(&app.pool, headers, app.demo)
+        .await?
+        .ok_or_else(|| expired(app.demo))
+}
+
+fn cookie(token: &str, seconds: u32, demo: bool) -> HeaderValue {
     format!(
         "{}={token}; Path=/; Max-Age={seconds}; HttpOnly; Secure; SameSite=Lax",
-        cookie_name()
+        cookie_name(demo)
     )
     .parse()
     .unwrap()
 }
 
-async fn issue(db: &mut PgConnection, id: Uuid) -> Result<HeaderValue, Failure> {
+async fn issue(db: &mut PgConnection, id: Uuid, demo: bool) -> Result<HeaderValue, Failure> {
     let token = Uuid::new_v4();
     sqlx::query("INSERT INTO sessions (token_hash, learner_id) VALUES ($1, $2)")
         .bind(Sha256::digest(token.as_bytes()).to_vec())
         .bind(id)
         .execute(db)
         .await?;
-    Ok(cookie(&token.to_string(), 30 * 86400))
+    Ok(cookie(&token.to_string(), 30 * 86400, demo))
 }
 
-pub async fn visit(
-    pool: &PgPool,
-    headers: &HeaderMap,
-) -> Result<(Uuid, Option<String>, Option<HeaderValue>), Failure> {
-    if let Some(current) = lookup(pool, headers).await? {
-        return Ok((current.id, current.email, None));
+pub struct Visit {
+    pub id: Uuid,
+    pub email: Option<String>,
+    pub cookie: Option<HeaderValue>,
+}
+
+pub async fn visit(app: &App, headers: &HeaderMap) -> Result<Option<Visit>, Failure> {
+    if let Some(current) = lookup(&app.pool, headers, app.demo).await? {
+        return Ok(Some(Visit {
+            id: current.id,
+            email: current.email,
+            cookie: None,
+        }));
     }
-    let mut tx = pool.begin().await?;
+    if !app.demo {
+        return Ok(None);
+    }
+    let mut tx = app.pool.begin().await?;
     let id = sqlx::query_scalar("INSERT INTO learners DEFAULT VALUES RETURNING id")
         .fetch_one(&mut *tx)
         .await?;
-    let cookie = issue(&mut tx, id).await?;
+    let cookie = issue(&mut tx, id, app.demo).await?;
     tx.commit().await?;
-    Ok((id, None, Some(cookie)))
+    Ok(Some(Visit {
+        id,
+        email: None,
+        cookie: Some(cookie),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -136,13 +173,13 @@ impl Credentials {
     }
 }
 
-async fn revoke(db: &mut PgConnection, session: &Session) -> Result<(), Failure> {
+async fn revoke(db: &mut PgConnection, session: &Session, demo: bool) -> Result<(), Failure> {
     let result = sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND expires_at > now()")
         .bind(&session.hash)
         .execute(db)
         .await?;
     if result.rows_affected() == 0 {
-        return Err(EXPIRED);
+        return Err(expired(demo));
     }
     Ok(())
 }
@@ -183,44 +220,65 @@ async fn password_job<T: Send + 'static>(
     .ok_or(BUSY)
 }
 
-pub async fn register(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(input): Json<Credentials>,
-) -> Result<Response, Failure> {
-    let current = session(&app.pool, &headers).await?;
-    if current.email.is_some() {
-        return Err(Failure(StatusCode::CONFLICT, "Already logged in."));
+pub fn read_password(mut input: impl Read) -> anyhow::Result<(String, bool)> {
+    let mut password = String::new();
+    input
+        .by_ref()
+        .take(laravel::hash::MAX_PASSWORD_BYTES as u64 + 3)
+        .read_to_string(&mut password)?;
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
     }
-    let (email, password) = input.validate()?;
-    throttle(&app.pool, "global", 60, 1).await?;
-    let hash = password_job(move || {
-        bcrypt::hash(password, if cfg!(test) { 4 } else { bcrypt::DEFAULT_COST })
-    })
-    .await?;
-    let mut tx = app.pool.begin().await?;
-    revoke(&mut tx, &current).await?;
-    sqlx::query(
-        "UPDATE learners SET email = $1, password_hash = $2 WHERE id = $3 AND email IS NULL",
+    if password.is_empty() {
+        let random = [*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()].concat();
+        return Ok((URL_SAFE_NO_PAD.encode(random), true));
+    }
+    Ok((password, false))
+}
+
+async fn account_hash(email: &str, password: &str) -> anyhow::Result<(String, String)> {
+    let (email, password) = Credentials {
+        email: email.into(),
+        password: password.into(),
+    }
+    .validate()
+    .map_err(|error| anyhow::anyhow!(error.1))?;
+    let cost = if cfg!(test) { 4 } else { bcrypt::DEFAULT_COST };
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(password, cost)).await??;
+    Ok((email, hash))
+}
+
+pub async fn create_user(pool: &PgPool, email: &str, password: &str) -> anyhow::Result<()> {
+    let (email, hash) = account_hash(email, password).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO learners (email, password_hash) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING",
     )
     .bind(email)
     .bind(hash)
-    .bind(current.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| {
-        if error
-            .as_database_error()
-            .is_some_and(|e| e.is_unique_violation())
-        {
-            Failure(StatusCode::CONFLICT, "That email is already registered.")
-        } else {
-            error.into()
-        }
-    })?;
-    let cookie = issue(&mut tx, current.id).await?;
-    tx.commit().await?;
-    Ok(changed(cookie))
+    .execute(pool)
+    .await?;
+    anyhow::ensure!(
+        inserted.rows_affected() == 1,
+        "An account with that email already exists."
+    );
+    Ok(())
+}
+
+pub async fn set_password(pool: &PgPool, email: &str, password: &str) -> anyhow::Result<()> {
+    let (email, hash) = account_hash(email, password).await?;
+    let updated = sqlx::query("UPDATE learners SET password_hash = $2 WHERE email = $1")
+        .bind(email)
+        .bind(hash)
+        .execute(pool)
+        .await?;
+    anyhow::ensure!(
+        updated.rows_affected() == 1,
+        "No account found with that email."
+    );
+    Ok(())
 }
 
 pub async fn login(
@@ -228,7 +286,7 @@ pub async fn login(
     headers: HeaderMap,
     Json(input): Json<Credentials>,
 ) -> Result<Response, Failure> {
-    let current = session(&app.pool, &headers).await?;
+    check_header(&headers)?;
     let (email, password) = input.validate()?;
     throttle(&app.pool, "global", 60, 1).await?;
     let account = sqlx::query_as::<_, (Uuid, String)>(
@@ -246,12 +304,17 @@ pub async fn login(
         return Err(invalid_login());
     }
     let mut tx = app.pool.begin().await?;
-    revoke(&mut tx, &current).await?;
+    if let Some(hash) = token_hash(&headers, app.demo) {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("DELETE FROM auth_limits WHERE scope = $1")
         .bind(scope)
         .execute(&mut *tx)
         .await?;
-    let cookie = issue(&mut tx, id).await?;
+    let cookie = issue(&mut tx, id, app.demo).await?;
     tx.commit().await?;
     Ok(changed(cookie))
 }
@@ -261,7 +324,7 @@ fn invalid_login() -> Failure {
 }
 
 pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, Failure> {
-    let current = session(&app.pool, &headers).await?;
-    revoke(&mut *app.pool.acquire().await?, &current).await?;
-    Ok(changed(cookie("", 0)))
+    let current = session(&app, &headers).await?;
+    revoke(&mut *app.pool.acquire().await?, &current, app.demo).await?;
+    Ok(changed(cookie("", 0, app.demo)))
 }

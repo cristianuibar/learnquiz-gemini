@@ -56,7 +56,7 @@ button:disabled {
   color: white;
 }
 
-.topic, dialog {
+.topic, .login {
   background: white;
   border: 1px solid #ded9e8;
   border-radius: 1.375rem;
@@ -83,18 +83,14 @@ input::placeholder {
   outline-offset: 2px;
 }
 
-dialog {
+.login {
   margin: auto;
-  width: min(26rem, 92vw);
+  max-width: 26rem;
   padding: 1.5rem;
   color: inherit;
 }
 
-dialog::backdrop {
-  background: #29214066;
-}
-
-dialog input {
+.login input {
   border: 1px solid #ccc6d8;
   margin-top: .375rem;
 }

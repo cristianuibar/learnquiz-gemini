@@ -95,101 +95,303 @@ async fn page(response: Response) -> AssertablePage {
 }
 
 #[tokio::test]
-async fn guest_registration_rotates_session_and_login_restores_account() {
-    let pool = pool().await;
+async fn live_visits_and_removed_signup_do_not_create_accounts_or_sessions() {
+    let pool = connect(&OnceCell::new()).await;
+    let (gemini, calls) = mock_gemini(&pool, vec![]).await;
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+        demo: false,
+    });
+    for path in ["/".to_owned(), format!("/paths/{}", Uuid::new_v4())] {
+        let home = send(&app, &path, "", Value::Null).await;
+        assert!(!home.headers().contains_key(header::SET_COOKIE));
+        page(home)
+            .await
+            .component("Home")
+            .equals("email", Value::Null)
+            .equals("path", Value::Null)
+            .equals("nextReview", Value::Null)
+            .equals("reviewAt", Value::Null)
+            .equals("demo", false)
+            .equals("geminiAvailable", false)
+            .has_count("paths", 0);
+    }
+    let credentials = json!({"email":"ada@example.org","password":"testing-only"});
+    let registration = send(&app, "/register", "", credentials).await;
+    assert_eq!(registration.status(), StatusCode::NOT_FOUND);
+    assert!(!registration.headers().contains_key(header::SET_COOKIE));
+    let counts: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM learners), (SELECT count(*) FROM sessions)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(counts, (0, 0));
+
+    let demo = demo::router(pool.clone()).await.unwrap();
+    let guest = cookie(&send(&demo, "/", "", Value::Null).await);
+    let legacy = guest.replacen("__Host-learnquiz-demo=", "__Host-learnquiz=", 1);
+    let home = send(&app, "/", &legacy, Value::Null).await;
+    assert!(!home.headers().contains_key(header::SET_COOKIE));
+    page(home)
+        .await
+        .equals("email", Value::Null)
+        .has_count("paths", 0);
+    let id = Uuid::new_v4();
+    for session in ["", legacy.as_str()] {
+        let paths = [
+            ("/paths".to_owned(), json!({"topic":"Stars"})),
+            (format!("/quizzes/{id}/1"), json!({})),
+            (format!("/questions/{id}/answer"), json!({"answer":"rain"})),
+            (format!("/questions/{id}/speech"), json!({})),
+            (
+                format!("/files/{id}/ask"),
+                json!({"position":1,"question":"What is gravity?"}),
+            ),
+            (format!("/files/{id}/remove"), json!({})),
+        ];
+        for (path, data) in paths {
+            assert_eq!(
+                send(&app, &path, session, data).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+        }
+        let resume = Request::get(format!("/questions/{id}"))
+            .header("x-learnquiz", "1")
+            .header(header::COOKIE, session)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(resume).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let document = upload(session, photo(ImageFormat::Png));
+        assert_eq!(
+            app.clone().oneshot(document).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+const TEST_PASSWORD: &str = "testing-only";
+static LOGIN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn invited_session(app: &Router, pool: &PgPool, email: &str) -> String {
+    auth::create_user(pool, email, TEST_PASSWORD).await.unwrap();
+    let _guard = LOGIN_TEST_LOCK.lock().await;
+    let login = send(
+        app,
+        "/login",
+        "",
+        json!({"email":email,"password":TEST_PASSWORD}),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    cookie(&login)
+}
+
+async fn learner_id(pool: &PgPool, email: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM learners WHERE email = $1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn fresh_session(app: &Router, pool: &PgPool) -> (String, Uuid) {
+    let email = format!("{}@example.org", Uuid::new_v4());
+    let session = invited_session(app, pool, &email).await;
+    (session, learner_id(pool, &email).await)
+}
+
+#[tokio::test]
+async fn admin_created_users_can_log_in_rotate_the_session_and_log_out() {
+    let pool = connect(&OnceCell::new()).await;
     let app = router(App {
         pool: pool.clone(),
         gemini: Gemini::new(pool.clone(), None).unwrap(),
+        demo: false,
     });
-    let home = send(&app, "/", "", Value::Null).await;
-    let guest = cookie(&home);
-    page(home)
-        .await
-        .component("Home")
-        .equals("email", Value::Null)
-        .equals("geminiAvailable", false);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::COOKIE, guest.parse().unwrap());
-    headers.insert("x-learnquiz", "1".parse().unwrap());
-    let learner = auth::session(&pool, &headers).await.ok().unwrap().id;
-    let credentials = json!({"email":"Ada@example.org","password":"testing-only"});
-    let register = send(&app, "/register", &guest, credentials.clone()).await;
-    assert_eq!(register.status(), StatusCode::NO_CONTENT);
-    let account = cookie(&register);
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM learners WHERE email = 'ada@example.org'")
-        .fetch_one(&pool)
+    let email = "ada@example.org";
+    let (password, generated) = auth::read_password(&b"testing-only\r\n"[..]).unwrap();
+    assert_eq!(password, TEST_PASSWORD);
+    assert!(!generated);
+    auth::create_user(&pool, " Ada@example.org ", &password)
         .await
         .unwrap();
-    assert_eq!(id, learner);
     assert_eq!(
-        send(&app, "/paths", &guest, json!({"topic":"Stars"}))
+        auth::create_user(&pool, "ADA@example.org", &password)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "An account with that email already exists."
+    );
+    assert!(
+        auth::create_user(&pool, "not-an-email", &password)
+            .await
+            .is_err()
+    );
+    assert!(
+        auth::create_user(&pool, "short@example.org", "short")
+            .await
+            .is_err()
+    );
+    let credentials = json!({"email":email,"password":password});
+    let cross_site = Request::post("/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(credentials.to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(cross_site).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let _guard = LOGIN_TEST_LOCK.lock().await;
+    let wrong = json!({"email":email,"password":"incorrect-test"});
+    assert_eq!(
+        send(&app, "/login", "", wrong).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let login = send(&app, "/login", "", credentials.clone()).await;
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let account = cookie(&login);
+    page(send(&app, "/", &account, Value::Null).await)
+        .await
+        .equals("email", email);
+
+    let login = send(&app, "/login", &account, credentials.clone()).await;
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let rotated = cookie(&login);
+    assert_ne!(rotated, account);
+    assert_eq!(
+        send(&app, "/paths", &account, json!({"topic":"Stars"}))
             .await
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    page(send(&app, "/", &account, Value::Null).await)
-        .await
-        .equals("email", "ada@example.org");
-
     let cross_site = Request::post("/logout")
-        .header(header::COOKIE, &account)
+        .header(header::COOKIE, &rotated)
         .body(Body::empty())
         .unwrap();
     assert_eq!(
         app.clone().oneshot(cross_site).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        send(&app, "/logout", &account, Value::Null).await.status(),
-        StatusCode::NO_CONTENT
+    let logout = send(&app, "/logout", &rotated, Value::Null).await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(
+        logout.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
     );
-    let fresh = send(&app, "/", &account, Value::Null).await;
-    let new_guest = cookie(&fresh);
-    page(fresh).await.equals("email", Value::Null);
-    let wrong = json!({"email":"ada@example.org","password":"incorrect-test"});
+    let home = send(&app, "/", &rotated, Value::Null).await;
+    assert!(!home.headers().contains_key(header::SET_COOKIE));
+    page(home).await.equals("email", Value::Null);
+
+    auth::set_password(&pool, email, "replacement-password")
+        .await
+        .unwrap();
     assert_eq!(
-        send(&app, "/login", &new_guest, wrong).await.status(),
+        auth::set_password(&pool, "unknown@example.org", "replacement-password")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "No account found with that email."
+    );
+    assert_eq!(
+        send(&app, "/login", "", credentials).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let login = send(&app, "/login", &new_guest, credentials).await;
+    let login = send(
+        &app,
+        "/login",
+        "",
+        json!({"email":email,"password":"replacement-password"}),
+    )
+    .await;
     assert_eq!(login.status(), StatusCode::NO_CONTENT);
     page(send(&app, "/", &cookie(&login), Value::Null).await)
         .await
-        .equals("email", "ada@example.org");
+        .equals("email", email);
+    let (generated_password, generated) = auth::read_password(std::io::empty()).unwrap();
+    assert!(generated);
+    assert_eq!(generated_password.len(), 43);
+    let generated_email = "generated@example.org";
+    auth::create_user(&pool, generated_email, &generated_password)
+        .await
+        .unwrap();
+    let login = send(
+        &app,
+        "/login",
+        "",
+        json!({"email":generated_email,"password":generated_password}),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    page(send(&app, "/", &cookie(&login), Value::Null).await)
+        .await
+        .equals("email", generated_email);
 }
 
 #[tokio::test]
-async fn login_throttle_survives_a_new_guest_session() {
-    let pool = pool().await;
+async fn login_throttles_globally_and_per_account_without_a_session() {
+    let pool = connect(&OnceCell::new()).await;
     let app = router(App {
         pool: pool.clone(),
         gemini: Gemini::new(pool.clone(), None).unwrap(),
+        demo: false,
     });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
-    let account = json!({"email":"Grace@example.org","password":"testing-only"});
-    assert_eq!(
-        send(&app, "/register", &guest, account.clone())
-            .await
-            .status(),
-        StatusCode::NO_CONTENT
-    );
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let email = "grace@example.org";
+    auth::create_user(&pool, email, TEST_PASSWORD)
+        .await
+        .unwrap();
+    let _guard = LOGIN_TEST_LOCK.lock().await;
+    let account = json!({"email":email,"password":TEST_PASSWORD});
     for _ in 0..5 {
-        let wrong = json!({"email":"grace@example.org","password":"incorrect-test"});
+        let wrong = json!({"email":email,"password":"incorrect-test"});
         assert_eq!(
-            send(&app, "/login", &guest, wrong).await.status(),
+            send(&app, "/login", "", wrong).await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
-    let fresh = cookie(&send(&app, "/", "", Value::Null).await);
     assert_eq!(
-        send(&app, "/login", &fresh, account.clone()).await.status(),
+        send(&app, "/login", "", account.clone()).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    sqlx::query("UPDATE auth_limits SET expires_at = now() WHERE scope = (SELECT id::text FROM learners WHERE email = 'grace@example.org')")
-        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE auth_limits SET expires_at = now() WHERE scope = $1")
+        .bind(learner_id(&pool, email).await.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
-        send(&app, "/login", &fresh, account).await.status(),
+        send(&app, "/login", "", account.clone()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let limits: Vec<String> = sqlx::query_scalar("SELECT scope FROM auth_limits")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(limits, ["global"]);
+    for _ in 7..60 {
+        let unknown = json!({"email":"unknown@example.org","password":TEST_PASSWORD});
+        assert_eq!(
+            send(&app, "/login", "", unknown).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        send(&app, "/login", "", account.clone()).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    sqlx::query("UPDATE auth_limits SET expires_at = now() WHERE scope = 'global'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, "/login", "", account).await.status(),
         StatusCode::NO_CONTENT
     );
 }
@@ -275,14 +477,15 @@ async fn assert_private_path(
 }
 
 #[tokio::test]
-async fn guest_reopens_each_generation_in_order_and_other_guests_cannot() {
+async fn owner_reopens_each_generation_in_order_and_other_users_cannot() {
     let pool = pool().await;
     let (gemini, _) = mock_gemini(&pool, vec![valid_path(), valid_path()]).await;
     let app = router(App {
         pool: pool.clone(),
         gemini,
+        demo: false,
     });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let (guest, _) = fresh_session(&app, &pool).await;
     let mut ids = Vec::new();
     for _ in 0..2 {
         let response = send(&app, "/paths", &guest, json!({"topic":" Gravity "})).await;
@@ -294,7 +497,8 @@ async fn guest_reopens_each_generation_in_order_and_other_guests_cannot() {
     assert_ne!(ids[0], ids[1]);
     let offline = router(App {
         pool: pool.clone(),
-        gemini: Gemini::new(pool, None).unwrap(),
+        gemini: Gemini::new(pool.clone(), None).unwrap(),
+        demo: false,
     });
     page(send(&offline, "/", &guest, Value::Null).await)
         .await
@@ -302,8 +506,8 @@ async fn guest_reopens_each_generation_in_order_and_other_guests_cannot() {
             "paths",
             json!([{"id":ids[1],"topic":"Gravity"},{"id":ids[0],"topic":"Gravity"}]),
         );
-    let home = send(&offline, "/", "", Value::Null).await;
-    let other = cookie(&home);
+    let (other, _) = fresh_session(&offline, &pool).await;
+    let home = send(&offline, "/", &other, Value::Null).await;
     page(home).await.has_count("paths", 0);
     for id in ids {
         assert_private_path(&offline, &guest, &other, &id, false).await;
@@ -335,8 +539,12 @@ async fn failed_generations_leave_no_partial_path_and_allow_retry() {
         ],
     )
     .await;
-    let app = router(App { pool, gemini });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+        demo: false,
+    });
+    let (guest, _) = fresh_session(&app, &pool).await;
     for expected in [
         StatusCode::BAD_GATEWAY,
         StatusCode::BAD_GATEWAY,
@@ -434,14 +642,12 @@ async fn review_queue_is_due_first_at_the_boundary_and_private_across_refreshes(
     let app = router(App {
         pool: db.clone(),
         gemini: Gemini::new(db.clone(), None).unwrap(),
+        demo: false,
     });
-    let home = send(&app, "/", "", Value::Null).await;
-    let guest = cookie(&home);
+    let (guest, learner) = fresh_session(&app, &db).await;
+    let (_, other) = fresh_session(&app, &db).await;
+    let home = send(&app, "/", &guest, Value::Null).await;
     page(home).await.equals("nextReview", Value::Null);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::COOKIE, guest.parse().unwrap());
-    let (learner, _, _) = auth::visit(&db, &headers).await.ok().unwrap();
-    let (other, _, _) = auth::visit(&db, &HeaderMap::new()).await.ok().unwrap();
     let first = review_question(&db, "What is gravity?").await;
     let second = review_question(&db, "What is weight?").await;
     for (owner, question, at) in [
@@ -570,9 +776,13 @@ async fn documents_create_private_paths_from_detected_file_content() {
         .map(|(mime, bytes)| (inline(mime, bytes), candidate("STOP", path.to_string())))
         .collect();
     let (gemini, calls) = document_server(&pool, exchanges).await;
-    let app = router(App { pool, gemini });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
-    let other = cookie(&send(&app, "/", "", Value::Null).await);
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+        demo: false,
+    });
+    let (guest, _) = fresh_session(&app, &pool).await;
+    let (other, _) = fresh_session(&app, &pool).await;
     for (mime, mut bytes) in files {
         if mime == "image/jpeg" {
             bytes.extend_from_slice(b"private phone trailer");
@@ -593,8 +803,12 @@ async fn documents_create_private_paths_from_detected_file_content() {
 async fn invalid_uploads_are_refused_before_sending_any_data() {
     let pool = pool().await;
     let (gemini, calls) = mock_gemini(&pool, vec![]).await;
-    let app = router(App { pool, gemini });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+        demo: false,
+    });
+    let (guest, _) = fresh_session(&app, &pool).await;
     let mut stalled = upload(&guest, vec![]);
     *stalled.body_mut() = Body::from_stream(tokio_stream::once(()).then(|_| async {
         tokio::time::pause();
@@ -653,14 +867,10 @@ async fn failed_documents_charge_each_attempt_without_saving_a_path() {
     let app = router(App {
         pool: pool.clone(),
         gemini,
+        demo: false,
     });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let (guest, learner) = fresh_session(&app, &pool).await;
     let request = upload(&guest, bytes.clone());
-    let learner = auth::session(&pool, request.headers())
-        .await
-        .ok()
-        .unwrap()
-        .id;
     for (request, expected, attempts) in [
         (request, StatusCode::BAD_GATEWAY, 3),
         (upload(&guest, bytes), StatusCode::UNPROCESSABLE_ENTITY, 4),
@@ -693,8 +903,12 @@ async fn slow_gemini_requests_keep_their_upload_slots() {
         format!("http://{}/", listener.local_addr().unwrap()),
     )
     .unwrap();
-    let app = router(App { pool, gemini });
-    let guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let app = router(App {
+        pool: pool.clone(),
+        gemini,
+        demo: false,
+    });
+    let (guest, _) = fresh_session(&app, &pool).await;
     let mut requests = tokio::task::JoinSet::new();
     let mut connections = Vec::new();
     for _ in 0..3 {
@@ -711,14 +925,21 @@ async fn slow_gemini_requests_keep_their_upload_slots() {
 }
 
 #[tokio::test]
-async fn demo_reset_is_private_and_registration_keeps_the_correction_and_schedule() {
+async fn demo_reset_is_private_and_the_demo_keeps_the_correction_and_schedule() {
     let pool = pool().await;
     let live = router(App {
         pool: pool.clone(),
         gemini: Gemini::new(pool.clone(), None).unwrap(),
+        demo: false,
     });
-    let app = demo::router(pool).await.unwrap();
-    let mut guest = cookie(&send(&app, "/", "", Value::Null).await);
+    let app = demo::router(pool.clone()).await.unwrap();
+    let home = send(&app, "/", "", Value::Null).await;
+    let mut guest = cookie(&home);
+    assert!(guest.starts_with("__Host-learnquiz-demo="));
+    page(home)
+        .await
+        .equals("demo", true)
+        .equals("email", Value::Null);
     let mut prompts = Vec::new();
     for run in 0..2 {
         let path = read(
@@ -754,14 +975,7 @@ async fn demo_reset_is_private_and_registration_keeps_the_correction_and_schedul
                 .has_count("paths", 0)
                 .equals("nextReview", Value::Null);
         } else {
-            let register = send(
-                &app,
-                "/register",
-                &guest,
-                json!({"email":"rehearsal@example.org","password":"testing-only"}),
-            )
-            .await;
-            let account = cookie(&register);
+            let (account, _) = fresh_session(&app, &pool).await;
             assert_eq!(
                 send(&app, reset, &account, json!({})).await.status(),
                 StatusCode::FORBIDDEN
@@ -771,10 +985,10 @@ async fn demo_reset_is_private_and_registration_keeps_the_correction_and_schedul
                 send(&app, reset, &other, json!({})).await.status(),
                 StatusCode::NO_CONTENT
             );
-            let home = page(send(&app, "/", &account, Value::Null).await).await;
+            let home = page(send(&app, "/", &guest, Value::Null).await).await;
             assert!(home.page().props["reviewAt"].is_number());
             home.has_count("paths", 1).equals("nextReview", question);
-            let result = read(submit(&account).await, StatusCode::OK).await;
+            let result = read(submit(&guest).await, StatusCode::OK).await;
             assert_eq!(result["grade"], "incorrect");
             assert_eq!(result["answer"], "evaporation");
         }

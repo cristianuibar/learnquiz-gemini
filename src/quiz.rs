@@ -62,7 +62,7 @@ async fn start(
     Path((path, lesson)): Path<(Uuid, i16)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     let objective: String = sqlx::query_scalar(
         "SELECT objective FROM lessons JOIN learning_paths ON path_id = id
          WHERE path_id = $1 AND position = $2 AND learner_id = $3 AND NOT from_document",
@@ -196,7 +196,7 @@ async fn resume(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     let _guard = lock_grading(&pending, id).await;
     let mut question = stored_question(&app, &pending, id, learner.id).await?;
     let result = question
@@ -220,7 +220,7 @@ async fn answer(
     headers: HeaderMap,
     Json(input): Json<Submission>,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     let submission = input.answer.trim();
     if !(1..=500).contains(&submission.chars().count()) || submission.contains(char::is_control) {
         return Err(Failure(
@@ -285,7 +285,7 @@ async fn speech(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Failure> {
-    let learner = auth::session(&app.pool, &headers).await?;
+    let learner = auth::session(&app, &headers).await?;
     if !app.gemini.speech_available() {
         return Err(Failure(
             StatusCode::SERVICE_UNAVAILABLE,

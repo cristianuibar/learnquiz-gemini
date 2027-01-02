@@ -44,15 +44,70 @@ fn grounded(answer: &str) -> Value {
     }]})
 }
 
+fn formatted_grounded(answer: &str) -> Value {
+    let mut response = grounded(answer);
+    let text = format!("**SUPPORTED**\n{answer}.");
+    let end = text.len();
+    response["candidates"][0]["content"]["parts"][0]["text"] = json!(text);
+    response["candidates"][0]["groundingMetadata"]["groundingSupports"][0]["segment"] = json!({
+        "startIndex":14,
+        "endIndex":end,
+        "text":format!("{answer}.")
+    });
+    response
+}
+
+fn unqueried_grounded(answer: &str) -> Value {
+    let mut response = grounded(answer);
+    response["candidates"][0]["groundingMetadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("webSearchQueries");
+    response
+}
+
+fn ungrounded(answer: &str) -> Response {
+    candidate("STOP", format!("SUPPORTED\n{answer}"))
+}
+
 async fn seeded(responses: Vec<Response>) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
-    seeded_with_speech(None, responses).await
+    seeded_with_limits(None, None, responses).await
 }
 
 async fn seeded_with_speech(
     speech_limit: Option<i64>,
     responses: Vec<Response>,
 ) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
-    let pool = pool().await;
+    seeded_with_limits(speech_limit, None, responses).await
+}
+
+async fn seeded_with_user_limit(
+    user_limit: i64,
+    responses: Vec<Response>,
+) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
+    seeded_with_limits(None, Some(user_limit), responses).await
+}
+
+async fn seeded_with_limits(
+    speech_limit: Option<i64>,
+    user_limit: Option<i64>,
+    responses: Vec<Response>,
+) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
+    seeded_in_pool(pool().await, speech_limit, user_limit, responses).await
+}
+
+async fn seeded_isolated(
+    responses: Vec<Response>,
+) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
+    seeded_in_pool(isolated_pool().await, None, None, responses).await
+}
+
+async fn seeded_in_pool(
+    pool: PgPool,
+    speech_limit: Option<i64>,
+    user_limit: Option<i64>,
+    responses: Vec<Response>,
+) -> (Router, PgPool, String, Uuid, Arc<AtomicUsize>) {
     let (mut gemini, calls) = mock_server(&pool, responses, |body| {
         let input = &body["contents"][0]["parts"][0]["text"];
         let config = &body["generationConfig"];
@@ -78,14 +133,26 @@ async fn seeded_with_speech(
                         "question":q,"verifiedAnswer":a,"citationIndices":[1],"submission":submission
                     })));
         }
+        let natural = input.as_str().is_some_and(|input| {
+            input.starts_with("Search the web for credible sources")
+                && [(FIRST, WEIGHT), (SECOND, FORMULA)]
+                    .iter()
+                    .any(|(question, answer)| {
+                        input.contains(&format!("Question: {question}\nProposed answer: {answer}\n"))
+                    })
+        });
         body["tools"] == json!([{"googleSearch":{}}])
-            && [(FIRST, WEIGHT), (SECOND, FORMULA)]
+            && ([(FIRST, WEIGHT), (SECOND, FORMULA)]
                 .iter()
                 .any(|(q, a)| pair == Some(json!({"question":q,"answer":a})))
+                || natural)
     })
     .await;
     if let Some(limit) = speech_limit {
         gemini.enable_mock_speech(limit);
+    }
+    if let Some(limit) = user_limit {
+        gemini.user_limit = limit;
     }
     let app = router(App {
         pool: pool.clone(),
@@ -263,7 +330,7 @@ async fn seeded_lesson_reveals_one_verified_answer_at_a_time_only_to_its_owner()
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     let reserved: i64 = sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1")
         .bind(path).fetch_one(&pool).await.unwrap();
-    assert_eq!(reserved, 154_000);
+    assert_eq!(reserved, 42_000);
 }
 
 #[tokio::test]
@@ -286,6 +353,7 @@ async fn only_verified_answers_are_saved_and_invalid_grades_preserve_their_sourc
         drafts(),
         candidate("STOP", format!("SUPPORTED\n{WEIGHT}")),
         Json(unrelated).into_response(),
+        ungrounded(WEIGHT),
         drafts(),
         Json(disputed).into_response(),
         Json(grounded(FORMULA)).into_response(),
@@ -353,6 +421,144 @@ async fn exhausted_search_quota_releases_the_failed_verification_and_saves_no_pa
     .await
     .unwrap();
     assert_eq!(ledger, (89_000, 0));
+}
+
+#[tokio::test]
+async fn one_natural_language_fallback_can_verify_a_formatted_supported_answer() {
+    let (app, pool, guest, path, calls) = seeded(vec![
+        drafts(),
+        ungrounded(WEIGHT),
+        ungrounded(FORMULA),
+        Json(formatted_grounded(WEIGHT)).into_response(),
+    ])
+    .await;
+    let first = read(
+        send(&app, &format!("/quizzes/{path}/1"), &guest, json!({})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(first["prompt"], FIRST);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let saved: Vec<(String, String, Vec<i32>)> = sqlx::query_as(
+        "SELECT prompt, answer, citation_indices FROM quiz_questions WHERE path_id = $1",
+    )
+    .bind(path)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, vec![(FIRST.into(), WEIGHT.into(), vec![1])]);
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1",
+    )
+    .bind(path)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, 25_000);
+}
+
+#[tokio::test]
+async fn repeated_ungrounded_verifications_use_only_one_fallback_and_save_no_quiz() {
+    let (app, pool, guest, path, calls) = seeded(vec![
+        drafts(),
+        ungrounded(WEIGHT),
+        ungrounded(FORMULA),
+        ungrounded(WEIGHT),
+    ])
+    .await;
+    assert_eq!(
+        send(&app, &format!("/quizzes/{path}/1"), &guest, json!({}))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let ledger: (i64, i64) = sqlx::query_as(
+        "SELECT reserved_micros, (SELECT count(*) FROM quiz_questions WHERE path_id = $1)
+         FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1",
+    )
+    .bind(path)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger, (11_000, 0));
+}
+
+#[tokio::test]
+async fn successful_verification_releases_the_unused_search_allowance_in_both_ledgers() {
+    let (app, pool, guest, path, calls) = seeded_isolated(vec![
+        drafts(),
+        Json(unqueried_grounded(WEIGHT)).into_response(),
+        Json(unqueried_grounded(FORMULA)).into_response(),
+    ])
+    .await;
+    assert_eq!(
+        send(&app, &format!("/quizzes/{path}/1"), &guest, json!({}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let ledgers: Vec<(String, i64)> =
+        sqlx::query_as("SELECT scope, reserved_micros FROM gemini_spend")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ledgers.len(), 2);
+    assert!(ledgers.iter().all(|(_, micros)| *micros == 8_000));
+}
+
+#[tokio::test]
+async fn unreadable_verification_does_not_discard_other_verified_questions() {
+    let (app, pool, guest, path, calls) = seeded(vec![
+        drafts(),
+        candidate("MAX_TOKENS", "incomplete".into()),
+        Json(grounded(FORMULA)).into_response(),
+    ])
+    .await;
+    let first = read(
+        send(&app, &format!("/quizzes/{path}/1"), &guest, json!({})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(first["prompt"], SECOND);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let saved: Vec<(String, Vec<i32>)> =
+        sqlx::query_as("SELECT prompt, citation_indices FROM quiz_questions WHERE path_id = $1")
+            .bind(path)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, vec![(SECOND.into(), vec![1])]);
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1",
+    )
+    .bind(path)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, 22_000);
+}
+
+#[tokio::test]
+async fn conservative_verification_reservation_still_enforces_the_learner_cap() {
+    let (app, pool, guest, path, calls) = seeded_with_user_limit(74_999, vec![drafts()]).await;
+    assert_eq!(
+        send(&app, &format!("/quizzes/{path}/1"), &guest, json!({}))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let ledger: (i64, i64) = sqlx::query_as(
+        "SELECT reserved_micros, (SELECT count(*) FROM quiz_questions WHERE path_id = $1)
+         FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1",
+    )
+    .bind(path)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ledger, (2_000, 0));
 }
 
 fn wav(samples: u32) -> Vec<u8> {
@@ -441,7 +647,7 @@ async fn speech_is_private_after_reveal_and_releases_failed_attempts_without_blo
     }
     let reserved: i64 = sqlx::query_scalar("SELECT reserved_micros FROM gemini_spend JOIN learning_paths ON scope = learner_id::text WHERE id = $1")
         .bind(path).fetch_one(&pool).await.unwrap();
-    assert_eq!(reserved, 184_000);
+    assert_eq!(reserved, 72_000);
     sqlx::query("UPDATE quiz_questions SET verified_at = now() - interval '31 minutes' WHERE path_id = $1 AND position = 1")
         .bind(path).execute(&pool).await.unwrap();
     let retry = read(submit().await, StatusCode::OK).await;

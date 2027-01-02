@@ -60,6 +60,7 @@ pub struct Lesson {
 pub(crate) struct SpendReservation {
     id: Uuid,
     learner: Uuid,
+    micros: i64,
 }
 
 struct CallAttempt {
@@ -201,18 +202,6 @@ impl Gemini {
         Ok(())
     }
 
-    async fn record_spend(
-        &self,
-        learner: Uuid,
-        micros: i64,
-        enforce_limits: bool,
-    ) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
-        self.add_spend(&mut tx, learner, micros, enforce_limits)
-            .await?;
-        tx.commit().await.map_err(|_| Error::Unavailable)
-    }
-
     async fn reserve_spend(&self, learner: Uuid, micros: i64) -> Result<SpendReservation, Error> {
         let id = Uuid::new_v4();
         let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
@@ -228,7 +217,11 @@ impl Gemini {
         .map_err(|_| Error::Unavailable)?;
         self.add_spend(&mut tx, learner, micros, true).await?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
-        Ok(SpendReservation { id, learner })
+        Ok(SpendReservation {
+            id,
+            learner,
+            micros,
+        })
     }
 
     async fn start_attempt(
@@ -283,19 +276,7 @@ impl Gemini {
         billable: bool,
     ) -> Result<(), Error> {
         if billable {
-            let updated = sqlx::query(
-                "UPDATE gemini_reservations SET state = 'billable'
-                 WHERE id = $1 AND state = 'open'",
-            )
-            .bind(reservation.id)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-            return if updated.rows_affected() == 1 {
-                Ok(())
-            } else {
-                Err(Error::Unavailable)
-            };
+            return self.bill_reservation(reservation, reservation.micros).await;
         }
         let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
         let updated = sqlx::query(
@@ -321,6 +302,43 @@ impl Gemini {
         .await
         .map_err(|_| Error::Unavailable)?;
         if released.rows_affected() != 2 {
+            return Err(Error::Unavailable);
+        }
+        tx.commit().await.map_err(|_| Error::Unavailable)
+    }
+
+    async fn bill_reservation(
+        &self,
+        reservation: &SpendReservation,
+        micros: i64,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+        let updated = sqlx::query(
+            "UPDATE gemini_reservations SET state = 'billable', micros = $2
+             WHERE id = $1 AND state = 'open'",
+        )
+        .bind(reservation.id)
+        .bind(micros)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Unavailable);
+        }
+        let delta = micros - reservation.micros;
+        let settled = sqlx::query(
+            "UPDATE gemini_spend s
+             SET reserved_micros = s.reserved_micros + $2::bigint
+             FROM gemini_reservations r
+             WHERE r.id = $1 AND s.utc_day = r.utc_day
+               AND s.scope IN ('global', r.learner_id::text)",
+        )
+        .bind(reservation.id)
+        .bind(delta)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if settled.rows_affected() != 2 {
             return Err(Error::Unavailable);
         }
         tx.commit().await.map_err(|_| Error::Unavailable)
@@ -392,6 +410,17 @@ impl Gemini {
     }
 
     async fn request(&self, learner: Uuid, body: Value, micros: i64) -> Result<Value, Error> {
+        self.request_with_cost(learner, body, micros, |_| None::<i64>)
+            .await
+    }
+
+    async fn request_with_cost(
+        &self,
+        learner: Uuid,
+        body: Value,
+        micros: i64,
+        cost: impl Fn(&Value) -> Option<i64>,
+    ) -> Result<Value, Error> {
         let key = self.key.as_ref().ok_or(Error::Unavailable)?;
         let request_id = Uuid::new_v4();
         let mut quota_retried = false;
@@ -412,7 +441,11 @@ impl Gemini {
                     let status = response.status();
                     let result = response.json().await;
                     self.finish_attempt(&call, Some(status), "success").await?;
-                    self.finish_reservation(&reservation, true).await?;
+                    if let Some(micros) = result.as_ref().ok().and_then(&cost) {
+                        self.bill_reservation(&reservation, micros).await?;
+                    } else {
+                        self.finish_reservation(&reservation, true).await?;
+                    }
                     let mut result: Value = result.map_err(|_| Error::Upstream)?;
                     return result
                         .get_mut("candidates")

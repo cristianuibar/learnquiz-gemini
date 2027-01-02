@@ -25,7 +25,7 @@ tar -czf "$revision.tar.gz" -C target/release learnquiz-gemini -C ../.. public/a
 sha256sum "$revision.tar.gz"
 ```
 
-Record the SHA, archive digest and architecture with the change. Reject a required glibc version above 2.39. Rebuild on the matching Ubuntu image if the ABI is wrong. Never replace the container's libc. The binary embeds the HTML shell and SQLx migrations. Ship the entire matching `public/assets` directory alongside it. Node and Cargo are build tools only.
+Record the SHA, archive digest and architecture with the change. Reject a required glibc version above 2.39. Rebuild on the matching Ubuntu image if the ABI is wrong. Never replace the container's libc. The binary embeds the HTML shell, SQLx migrations and the checkout commit used as the asset URL version. Build from a Git checkout so Cargo can read that commit; the existing fresh-checkout release build needs no extra build-time or runtime setting. Ship the entire matching `public/assets` directory alongside it. Node and Cargo are build tools only.
 
 ## Approval gate
 
@@ -104,7 +104,7 @@ ln -s "releases/$revision" current.new && mv -Tf current.new current
 
 ## Serve HTTPS and check the release
 
-Use Enhance's managed certificate and renewal for the approved hostname. Redirect HTTP to HTTPS. Proxy all paths, including `/assets/`, to the same process. On Dragon the platform proxy is outside the site's network namespace, so configure the upstream as the site's namespace address on port 8000 rather than loopback. For an Nginx HTTPS virtual host in the same namespace, the equivalent location is below. Use the panel's supported configuration mechanism and validate before reloading. Disable site and CDN caching, including for the stable JS and CSS filenames. Purge old cached assets on cutover and rollback.
+Use Enhance's managed certificate and renewal for the approved hostname. Redirect HTTP to HTTPS. Proxy all paths, including `/assets/`, to the same process. On Dragon the platform proxy is outside the site's network namespace, so configure the upstream as the site's namespace address on port 8000 rather than loopback. For an Nginx HTTPS virtual host in the same namespace, the equivalent location is below. Use the panel's supported configuration mechanism and validate before reloading. Disable site and CDN caching. Do not add or override `Cache-Control` at the proxy: the app sends `Cache-Control: no-cache` for every `/assets/` response and changes the asset query string when the release commit changes. Browsers can still revalidate with the file validators. Purge old cached assets on cutover and rollback.
 
 ```nginx
 location / {
@@ -117,7 +117,6 @@ location / {
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_read_timeout 60s;
     proxy_cache off;
-    add_header Cache-Control "no-store" always;
 }
 ```
 
@@ -131,7 +130,7 @@ for base in http://127.0.0.1:8000 "$origin"; do
 done
 ```
 
-- Confirm JS, CSS and HTML content types, a valid certificate and the HTTP redirect. Verify the page renders and a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
+- Confirm JS and CSS responses include `Cache-Control: no-cache`, the HTML asset URLs include `?v=<release commit>`, content types are correct, the certificate is valid and HTTP redirects. Verify the page renders and a reload keeps the session. Inspect only cookie attributes. Expect `__Host-learnquiz`, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain and a 30-day lifetime. Never weaken Secure for HTTP.
 - There is no dedicated health route. A fresh `GET /` writes a guest and session. Use `GET /assets/app.css` for repeated liveness probes and `psql -X -c 'SELECT 1'` separately for database connectivity. Alert on failures.
 - Confirm the offline state before enabling spend. Only with approved limits, inject the server key, set both caps and restart. Verify the expected form state without submitting a paid request. Check the supervisor restarts the app with its working directory and environment intact before opening traffic.
 

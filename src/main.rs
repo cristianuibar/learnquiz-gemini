@@ -23,6 +23,8 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+const BUILD_ID: &str = env!("LEARNQUIZ_BUILD_ID");
+
 #[derive(Clone)]
 struct App {
     pool: PgPool,
@@ -70,7 +72,11 @@ async fn serve() -> anyhow::Result<()> {
 
 fn router(app: App) -> Router {
     let config = Config::new().root_view(|view: &inertia::View<'_>| {
-        format!(include_str!("../resources/app.html"), view.body)
+        format!(
+            include_str!("../resources/app.html"),
+            body = view.body,
+            version = BUILD_ID
+        )
     });
     Router::new()
         .route("/", get(home))
@@ -92,7 +98,11 @@ fn router(app: App) -> Router {
         .layer(inertia::axum::InertiaLayer::new(config))
         .nest_service(
             "/assets",
-            tower_http::services::ServeDir::new("public/assets"),
+            tower_http::set_header::SetResponseHeader::overriding(
+                tower_http::services::ServeDir::new("public/assets"),
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            ),
         )
         .with_state(app)
 }

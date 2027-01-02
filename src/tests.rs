@@ -32,6 +32,55 @@ fn bind_addr_defaults_to_loopback_and_accepts_an_override() {
     assert!(bind_addr(Some("not-an-address")).is_err());
 }
 
+#[tokio::test]
+async fn assets_revalidate_and_html_uses_the_build_version() {
+    let pool = pool().await;
+    let app = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool, None).unwrap(),
+    });
+    let name = format!("cache-test-{}.css", Uuid::new_v4());
+    let path = std::path::Path::new("public/assets").join(&name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "body{}").unwrap();
+    let asset = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/assets/{name}?v=old"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::OK);
+    assert_eq!(asset.headers()[header::CACHE_CONTROL], "no-cache");
+    std::fs::remove_file(path).unwrap();
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::get("/assets/definitely-missing.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()[header::CACHE_CONTROL], "no-cache");
+
+    let home = send(&app, "/", "", Value::Null).await;
+    assert_eq!(home.status(), StatusCode::OK);
+    let bytes = to_bytes(home.into_body(), 32_768).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        html.contains(&format!(r#"href="/assets/app.css?v={BUILD_ID}""#)),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(r#"src="/assets/app.js?v={BUILD_ID}""#)),
+        "{html}"
+    );
+}
+
 pub async fn pool() -> PgPool {
     static DATABASE: OnceCell<PgConnectOptions> = OnceCell::const_new();
     connect(&DATABASE).await

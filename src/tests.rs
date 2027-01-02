@@ -33,6 +33,33 @@ fn bind_addr_defaults_to_loopback_and_accepts_an_override() {
 }
 
 #[tokio::test]
+async fn health_returns_200_when_database_is_up() {
+    assert_health(pool().await, StatusCode::OK, "ok").await;
+}
+
+#[tokio::test]
+async fn health_returns_503_when_database_pool_is_closed() {
+    let pool = pool().await;
+    pool.close().await;
+    assert_health(pool, StatusCode::SERVICE_UNAVAILABLE, "db_unavailable").await;
+}
+
+async fn assert_health(pool: PgPool, status: StatusCode, body_status: &str) {
+    let app = router(App {
+        pool: pool.clone(),
+        gemini: Gemini::new(pool, None).unwrap(),
+    });
+    let response = app
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(read(response, status).await, json!({"status": body_status}));
+}
+
+#[tokio::test]
 async fn assets_revalidate_and_html_uses_the_build_version() {
     let pool = pool().await;
     let app = router(App {

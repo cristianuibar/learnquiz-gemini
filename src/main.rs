@@ -96,6 +96,7 @@ fn router(app: App) -> Router {
         .merge(quiz::routes())
         .layer(DefaultBodyLimit::max(4096))
         .layer(inertia::axum::InertiaLayer::new(config))
+        .route("/health", get(health))
         .nest_service(
             "/assets",
             tower_http::set_header::SetResponseHeader::overriding(
@@ -105,6 +106,19 @@ fn router(app: App) -> Router {
             ),
         )
         .with_state(app)
+}
+
+async fn health(State(app): State<App>) -> impl IntoResponse {
+    let (code, status) = if sqlx::query("SELECT 1").execute(&app.pool).await.is_ok() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable")
+    };
+    (
+        code,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "status": status })),
+    )
 }
 
 struct Failure(StatusCode, &'static str);

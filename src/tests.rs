@@ -350,9 +350,23 @@ async fn admin_created_users_can_log_in_rotate_the_session_and_log_out() {
     assert!(!home.headers().contains_key(header::SET_COOKIE));
     page(home).await.equals("email", Value::Null);
 
+    let mut active = Vec::new();
+    for _ in 0..2 {
+        let login = send(&app, "/login", "", credentials.clone()).await;
+        assert_eq!(login.status(), StatusCode::NO_CONTENT);
+        active.push(cookie(&login));
+    }
     auth::set_password(&pool, email, "replacement-password")
         .await
         .unwrap();
+    for session in active {
+        assert_eq!(
+            send(&app, "/paths", &session, json!({"topic":"Stars"}))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     assert_eq!(
         auth::set_password(&pool, "unknown@example.org", "replacement-password")
             .await

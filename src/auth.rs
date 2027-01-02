@@ -269,15 +269,19 @@ pub async fn create_user(pool: &PgPool, email: &str, password: &str) -> anyhow::
 
 pub async fn set_password(pool: &PgPool, email: &str, password: &str) -> anyhow::Result<()> {
     let (email, hash) = account_hash(email, password).await?;
-    let updated = sqlx::query("UPDATE learners SET password_hash = $2 WHERE email = $1")
-        .bind(email)
-        .bind(hash)
-        .execute(pool)
+    let mut tx = pool.begin().await?;
+    let id: Uuid =
+        sqlx::query_scalar("UPDATE learners SET password_hash = $2 WHERE email = $1 RETURNING id")
+            .bind(email)
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("No account found with that email."))?;
+    sqlx::query("DELETE FROM sessions WHERE learner_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
-    anyhow::ensure!(
-        updated.rows_affected() == 1,
-        "No account found with that email."
-    );
+    tx.commit().await?;
     Ok(())
 }
 
